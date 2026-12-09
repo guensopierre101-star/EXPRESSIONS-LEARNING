@@ -1,0 +1,6 @@
+{
+  "name": "Expression Coach",
+  "description": "Coach audio mobile-first pour comprendre les expressions anglaises en anglais simple, propulsé par Groq et Chatterbox TTS.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,190 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isAdmin() {
+      return isSignedIn()
+        && request.auth.token.email is string
+        && request.auth.token.email.lower() == 'guensopierre101@gmail.com';
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isApprovedUser(userId) {
+      return isOwner(userId)
+        && exists(/databases/$(database)/documents/accessRequests/$(userId))
+        && get(/databases/$(database)/documents/accessRequests/$(userId)).data.status == 'approved';
+    }
+
+    function isValidAccessRequest(data, userId) {
+      return data.keys().hasAll([
+          'uid',
+          'email',
+          'displayName',
+          'photoURL',
+          'status',
+          'reviewedBy',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid',
+          'email',
+          'displayName',
+          'photoURL',
+          'status',
+          'reviewedBy',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.uid is string
+        && data.uid == userId
+        && data.uid.size() >= 1
+        && data.uid.size() <= 128
+        && data.email is string
+        && data.email.size() >= 3
+        && data.email.size() <= 254
+        && data.displayName is string
+        && data.displayName.size() <= 120
+        && data.photoURL is string
+        && data.photoURL.size() <= 500
+        && data.status is string
+        && data.status in ['pending', 'approved', 'rejected']
+        && data.reviewedBy is string
+        && data.reviewedBy.size() <= 254
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPracticeEntry(data, userId) {
+      return data.keys().hasAll([
+          'ownerId',
+          'expression',
+          'speaker',
+          'practiceCount',
+          'createdAt',
+          'lastPracticedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId',
+          'expression',
+          'speaker',
+          'practiceCount',
+          'createdAt',
+          'lastPracticedAt'
+        ])
+        && data.ownerId is string
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.ownerId.size() >= 1
+        && data.ownerId.size() <= 128
+        && data.expression is string
+        && data.expression.size() >= 1
+        && data.expression.size() <= 240
+        && data.speaker is string
+        && data.speaker.size() >= 1
+        && data.speaker.size() <= 64
+        && data.practiceCount is int
+        && data.practiceCount >= 1
+        && data.practiceCount <= 100000
+        && data.createdAt is timestamp
+        && data.lastPracticedAt is timestamp;
+    }
+
+    match /accessRequests/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isValidId(userId)
+        && isOwner(userId)
+        && isValidAccessRequest(incoming(), userId)
+        && incoming().uid == request.auth.uid
+        && request.auth.token.email is string
+        && incoming().email.lower() == request.auth.token.email.lower()
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          (isAdmin() && incoming().status == 'approved' && incoming().reviewedBy == request.auth.token.email)
+          || (incoming().status == 'pending' && incoming().reviewedBy == '')
+        );
+      allow update: if isValidId(userId)
+        && isSignedIn()
+        && isValidAccessRequest(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().email == existing().email
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (
+            isAdmin()
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status',
+              'reviewedBy',
+              'updatedAt',
+              'displayName',
+              'photoURL'
+            ])
+          )
+          || (
+            isOwner(userId)
+            && incoming().status == existing().status
+            && incoming().reviewedBy == existing().reviewedBy
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'displayName',
+              'photoURL',
+              'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isValidId(userId) && isAdmin() && userId != request.auth.uid;
+    }
+
+    match /users/{userId}/practiceHistory/{entryId} {
+      allow get: if isValidId(userId) && isValidId(entryId) && isOwner(userId) && (isAdmin() || isApprovedUser(userId));
+      allow list: if isValidId(userId) && isOwner(userId) && (isAdmin() || isApprovedUser(userId)) && resource.data.ownerId == request.auth.uid;
+      allow create: if isValidId(userId)
+        && isValidId(entryId)
+        && isOwner(userId)
+        && (isAdmin() || isApprovedUser(userId))
+        && isValidPracticeEntry(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().lastPracticedAt == request.time;
+      allow update: if isValidId(userId)
+        && isValidId(entryId)
+        && isOwner(userId)
+        && (isAdmin() || isApprovedUser(userId))
+        && isValidPracticeEntry(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().expression == existing().expression
+        && incoming().createdAt == existing().createdAt
+        && incoming().lastPracticedAt == request.time
+        && incoming().practiceCount >= existing().practiceCount
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'speaker',
+          'practiceCount',
+          'lastPracticedAt'
+        ]);
+      allow delete: if isValidId(userId) && isValidId(entryId) && isOwner(userId) && (isAdmin() || isApprovedUser(userId));
+    }
+  }
+}

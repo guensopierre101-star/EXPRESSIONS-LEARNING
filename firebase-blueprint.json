@@ -1,0 +1,128 @@
+{
+  "entities": {
+    "PracticeEntry": {
+      "title": "PracticeEntry",
+      "description": "An English vocabulary word or expression practiced by a student.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the student who practiced this item.",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "expression": {
+          "type": "string",
+          "description": "The English word or expression practiced by the student.",
+          "minLength": 1,
+          "maxLength": 240
+        },
+        "speaker": {
+          "type": "string",
+          "description": "Deepgram Aura-2 voice model identifier last used for this entry.",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "practiceCount": {
+          "type": "integer",
+          "description": "Total number of times the student has practiced this item."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the entry was first practiced."
+        },
+        "lastPracticedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the entry was most recently practiced."
+        }
+      },
+      "required": [
+        "ownerId",
+        "expression",
+        "speaker",
+        "practiceCount",
+        "createdAt",
+        "lastPracticedAt"
+      ]
+    },
+    "AccessRequest": {
+      "title": "AccessRequest",
+      "description": "User authentication profile and admin approval status controlling access to the app.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the user requesting or granted access.",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Verified email address of the signed-in user.",
+          "minLength": 3,
+          "maxLength": 254
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Display name from the user account.",
+          "minLength": 0,
+          "maxLength": 120
+        },
+        "photoURL": {
+          "type": "string",
+          "description": "Profile photo URL from the user account.",
+          "minLength": 0,
+          "maxLength": 500
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "approved", "rejected"],
+          "description": "Approval state managed by the admin."
+        },
+        "reviewedBy": {
+          "type": "string",
+          "description": "Email of the admin who approved or rejected access, or empty string if unreviewed.",
+          "minLength": 0,
+          "maxLength": 254
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the access request was first created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the most recent status or profile update."
+        }
+      },
+      "required": [
+        "uid",
+        "email",
+        "displayName",
+        "photoURL",
+        "status",
+        "reviewedBy",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/practiceHistory/{entryId}": {
+      "schema": {
+        "$ref": "#/entities/PracticeEntry"
+      },
+      "description": "Per-user practiced English expressions and vocabulary words."
+    },
+    "/accessRequests/{userId}": {
+      "schema": {
+        "$ref": "#/entities/AccessRequest"
+      },
+      "description": "User access requests and admin approval records."
+    }
+  }
+}
