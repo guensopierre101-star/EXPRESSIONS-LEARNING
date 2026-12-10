@@ -488,3 +488,32 @@ export async function clearCloudPracticeHistory(uid: string, entryIds: string[])
     handleFirestoreError(error, OperationType.DELETE, colPath);
   }
 }
+
+export type ApiKeyService = 'gemini' | 'groq' | 'deepgram' | 'nvidia';
+export type UserApiKeys = Partial<Record<ApiKeyService, string>>;
+
+const API_KEY_SERVICES: ApiKeyService[] = ['gemini', 'groq', 'deepgram', 'nvidia'];
+
+export async function loadUserApiKeys(uid: string): Promise<UserApiKeys> {
+  const snap = await getDoc(doc(db, 'users', uid, 'settings', 'apiKeys'));
+  if (!snap.exists()) return {};
+  const data = snap.data() as Record<string, unknown>;
+  const keys: UserApiKeys = {};
+  for (const service of API_KEY_SERVICES) {
+    const value = data[service];
+    if (typeof value === 'string' && value.trim()) keys[service] = value.trim();
+  }
+  return keys;
+}
+
+export async function saveUserApiKeys(uid: string, keys: UserApiKeys): Promise<void> {
+  const payload: Record<string, unknown> = {
+    ownerId: uid,
+    updatedAt: serverTimestamp(),
+  };
+  for (const service of API_KEY_SERVICES) {
+    const value = (keys[service] || '').trim();
+    if (value) payload[service] = value.slice(0, 400);
+  }
+  await setDoc(doc(db, 'users', uid, 'settings', 'apiKeys'), payload);
+}

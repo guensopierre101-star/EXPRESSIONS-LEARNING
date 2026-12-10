@@ -17,6 +17,13 @@ import {
   synthesizeWithDeepgramAura2,
 } from './deepgramTts.ts';
 import type { DeepgramCoachSpeaker } from './deepgramTts.ts';
+import {
+  ALLOW_SERVER_KEYS,
+  getRequestKey,
+  sanitizeUserKey,
+  withUserKeys,
+} from './userKeys.ts';
+import type { ApiKeyService } from './userKeys.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -61,6 +68,9 @@ const ttsAudioCache = new Map<string, CachedTtsPayload>();
 const inFlightTtsRequests = new Map<string, Promise<CachedTtsPayload>>();
 
 function getGroqApiKey(): string | null {
+  const ownKey = getRequestKey('groq');
+  if (ownKey) return ownKey;
+  if (!ALLOW_SERVER_KEYS) return null;
   const candidates = [
     process.env.GROQ_API_KEY,
     process.env.GROQ_KEY,
@@ -78,6 +88,9 @@ function getGroqApiKey(): string | null {
 }
 
 function getGeminiApiKey(): string | null {
+  const ownKey = getRequestKey('gemini');
+  if (ownKey) return ownKey;
+  if (!ALLOW_SERVER_KEYS) return null;
   const candidates = [process.env.GEMINI_API_KEY, process.env.GOOGLE_API_KEY];
   for (const candidate of candidates) {
     if (!candidate) continue;
@@ -90,6 +103,9 @@ function getGeminiApiKey(): string | null {
 }
 
 function getNvidiaApiKey(): string | null {
+  const ownKey = getRequestKey('nvidia');
+  if (ownKey) return ownKey;
+  if (!ALLOW_SERVER_KEYS) return null;
   const candidates = [
     process.env.NVIDIA_API_KEY,
     process.env.NVIDIA_NIM_API_KEY,
@@ -106,15 +122,15 @@ function getNvidiaApiKey(): string | null {
   return null;
 }
 
-let cachedGeminiKey: string | null = null;
-let cachedGeminiClients: { ai: GoogleGenAI; ttsAi: GoogleGenAI } | null = null;
+type GeminiClients = { ai: GoogleGenAI; ttsAi: GoogleGenAI };
+const MAX_GEMINI_CLIENTS = 40;
+const geminiClientsByKey = new Map<string, GeminiClients>();
 
-function getGeminiClients(): { ai: GoogleGenAI; ttsAi: GoogleGenAI } | null {
+function getGeminiClients(): GeminiClients | null {
   const apiKey = getGeminiApiKey();
   if (!apiKey) return null;
-  if (cachedGeminiClients && cachedGeminiKey === apiKey) {
-    return cachedGeminiClients;
-  }
+  const existing = geminiClientsByKey.get(apiKey);
+  if (existing) return existing;
   const ai = new GoogleGenAI({
     apiKey,
     httpOptions: {
@@ -128,9 +144,13 @@ function getGeminiClients(): { ai: GoogleGenAI; ttsAi: GoogleGenAI } | null {
       headers: { 'User-Agent': 'aistudio-build' },
     },
   });
-  cachedGeminiKey = apiKey;
-  cachedGeminiClients = { ai, ttsAi };
-  return cachedGeminiClients;
+  if (geminiClientsByKey.size >= MAX_GEMINI_CLIENTS) {
+    const oldest = geminiClientsByKey.keys().next().value;
+    if (oldest !== undefined) geminiClientsByKey.delete(oldest);
+  }
+  const clients = { ai, ttsAi };
+  geminiClientsByKey.set(apiKey, clients);
+  return clients;
 }
 
 function isRateLimitError(err: unknown): boolean {
@@ -252,7 +272,7 @@ async function synthesizeWithGeminiAudio(
 ): Promise<{ audioBase64: string; mimeType: string; voiceModel: string }> {
   const clients = getGeminiClients();
   if (!clients) {
-    throw new Error('La clé serveur GEMINI_API_KEY n’est pas configurée.');
+    throw new Error('Votre clé Gemini n’est pas configurée (menu « Mes clés API »).');
   }
 
   const cleanText = stripBracketedTags(text).slice(0, 1900);
@@ -467,7 +487,7 @@ async function getAvailableGroqChatModels(apiKey: string): Promise<string[]> {
 async function generateOralCoachScriptWithGemini(expression: string): Promise<string> {
   const clients = getGeminiClients();
   if (!clients) {
-    throw new Error('GEMINI_API_KEY indisponible pour la bascule de secours.');
+    throw new Error('Clé Gemini indisponible pour la bascule de secours.');
   }
   const response = await clients.ai.models.generateContent({
     model: GEMINI_LITE_MODEL,
@@ -524,7 +544,7 @@ async function generateCoachTextWithNvidiaNim(
         const errBody = await response.text().catch(() => '');
         if (response.status === 401 || response.status === 403) {
           throw new Error(
-            'Clé NVIDIA_API_KEY invalide ou expirée. Vérifiez NVIDIA_API_KEY dans Settings → Secrets.'
+            'Votre clé NVIDIA NIM est invalide ou expirée. Vérifiez-la dans « Mes clés API ».'
           );
         }
         throw new Error(`NVIDIA NIM (${response.status}): ${errBody.slice(0, 160)}`);
@@ -546,7 +566,7 @@ async function generateCoachTextWithNvidiaNim(
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       errors.push(`${model}: ${msg}`);
-      if (msg.includes('NVIDIA_API_KEY invalide')) {
+      if (msg.includes('clé NVIDIA NIM est invalide')) {
         break;
       }
     }
@@ -598,7 +618,7 @@ async function generateOralCoachScript(
           const errBody = await response.text().catch(() => '');
           if (response.status === 401) {
             throw new Error(
-              'Clé GROQ_API_KEY invalide ou expirée. Vérifiez GROQ_API_KEY dans Settings → Secrets.'
+              'Votre clé Groq est invalide ou expirée. Vérifiez-la dans « Mes clés API ».'
             );
           }
           if (response.status === 429) {
@@ -623,7 +643,7 @@ async function generateOralCoachScript(
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         errors.push(`${model}: ${msg}`);
-        if (msg.includes('GROQ_API_KEY invalide') || isRateLimitError(msg)) {
+        if (msg.includes('clé Groq est invalide') || isRateLimitError(msg)) {
           break;
         }
       }
@@ -849,7 +869,7 @@ async function transcribeSpeechWithGroq(
     const errBody = await response.text().catch(() => '');
     if (response.status === 401) {
       throw new Error(
-        'Clé GROQ_API_KEY invalide ou expirée. Vérifiez GROQ_API_KEY dans Settings → Secrets.'
+        'Votre clé Groq est invalide ou expirée. Vérifiez-la dans « Mes clés API ».'
       );
     }
     throw new Error(`Groq Whisper (${response.status}): ${errBody.slice(0, 160)}`);
@@ -935,7 +955,7 @@ async function transcribeSpeechWithGemini(
 ): Promise<string> {
   const clients = getGeminiClients();
   if (!clients) {
-    throw new Error('GEMINI_API_KEY indisponible pour la transcription de secours.');
+    throw new Error('Clé Gemini indisponible pour la transcription de secours.');
   }
 
   const safeType = detectAudioMimeType(audioBuffer, mimeType);
@@ -1025,7 +1045,7 @@ async function generateSpeakingCorrectionScriptWithGemini(
 ): Promise<string> {
   const clients = getGeminiClients();
   if (!clients) {
-    throw new Error('GEMINI_API_KEY indisponible pour la correction de secours.');
+    throw new Error('Clé Gemini indisponible pour la correction de secours.');
   }
 
   const response = await clients.ai.models.generateContent({
@@ -1093,7 +1113,7 @@ async function generateSpeakingCorrectionScript(
           const errBody = await response.text().catch(() => '');
           if (response.status === 401) {
             throw new Error(
-              'Clé GROQ_API_KEY invalide ou expirée. Vérifiez GROQ_API_KEY dans Settings → Secrets.'
+              'Votre clé Groq est invalide ou expirée. Vérifiez-la dans « Mes clés API ».'
             );
           }
           throw new Error(`Groq (${response.status}): ${errBody.slice(0, 160)}`);
@@ -1115,7 +1135,7 @@ async function generateSpeakingCorrectionScript(
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         errors.push(`${model}: ${msg}`);
-        if (msg.includes('GROQ_API_KEY invalide') || isRateLimitError(msg)) {
+        if (msg.includes('clé Groq est invalide') || isRateLimitError(msg)) {
           break;
         }
       }
@@ -1212,6 +1232,7 @@ async function startServer() {
   app.post(
     '/api/practice-speaking',
     parseAudioUpload,
+    withUserKeys,
     async (req: Request, res: Response) => {
       const groqApiKey = getGroqApiKey();
       const geminiApiKey = getGeminiApiKey();
@@ -1219,7 +1240,7 @@ async function startServer() {
       if (!groqApiKey && !geminiApiKey && !nvidiaApiKey) {
         res.status(503).json({
           error:
-            "Aucune clé API serveur (GROQ_API_KEY, GEMINI_API_KEY ou NVIDIA_API_KEY) n'est configurée dans Settings → Secrets.",
+            "Aucune clé API personnelle trouvée. Ouvrez « Mes clés API » et ajoutez au moins votre clé Gemini ou Groq.",
         });
         return;
       }
@@ -1313,14 +1334,14 @@ async function startServer() {
     }
   );
 
-  app.post('/api/coach-audio', async (req: Request, res: Response) => {
+  app.post('/api/coach-audio', withUserKeys, async (req: Request, res: Response) => {
     const groqApiKey = getGroqApiKey();
     const geminiApiKey = getGeminiApiKey();
     const nvidiaApiKey = getNvidiaApiKey();
     if (!groqApiKey && !geminiApiKey && !nvidiaApiKey) {
       res.status(503).json({
         error:
-          "Aucune clé API serveur (GROQ_API_KEY, GEMINI_API_KEY ou NVIDIA_API_KEY) n'est configurée dans Settings → Secrets.",
+          "Aucune clé API personnelle trouvée. Ouvrez « Mes clés API » et ajoutez au moins votre clé Gemini ou Groq.",
       });
       return;
     }
@@ -1450,7 +1471,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/tts', async (req: Request, res: Response) => {
+  app.post('/api/tts', withUserKeys, async (req: Request, res: Response) => {
     const rawText = sanitizeText(req.body?.text, 1000);
     const cleaned = stripBracketedTags(rawText);
     if (!cleaned) {
@@ -1529,6 +1550,64 @@ async function startServer() {
           ? err.message
           : 'La synthèse vocale est temporairement indisponible.';
       res.status(502).json({ error: message });
+    }
+  });
+
+  const TEST_KEY_SERVICES: readonly ApiKeyService[] = ['gemini', 'groq', 'deepgram', 'nvidia'];
+
+  // Vérifie qu'une clé personnelle fonctionne (appel minimal côté serveur, pas de souci CORS).
+  // La clé n'est ni journalisée ni conservée.
+  app.post('/api/test-key', async (req: Request, res: Response) => {
+    const service = req.body?.service as ApiKeyService;
+    const key = sanitizeUserKey(req.body?.key);
+    if (!TEST_KEY_SERVICES.includes(service) || !key) {
+      res.status(400).json({ ok: false, message: 'Clé ou service invalide.' });
+      return;
+    }
+
+    try {
+      let response: globalThis.Response;
+      if (service === 'gemini') {
+        response = await fetch('https://generativelanguage.googleapis.com/v1beta/models?pageSize=1', {
+          headers: { 'x-goog-api-key': key },
+          signal: AbortSignal.timeout(12000),
+        });
+      } else if (service === 'groq') {
+        response = await fetch(`${GROQ_API_BASE}/models`, {
+          headers: { Authorization: `Bearer ${key}` },
+          signal: AbortSignal.timeout(12000),
+        });
+      } else if (service === 'deepgram') {
+        response = await fetch('https://api.deepgram.com/v1/auth/token', {
+          headers: { Authorization: `Token ${key}` },
+          signal: AbortSignal.timeout(12000),
+        });
+      } else {
+        response = await fetch(`${NVIDIA_API_BASE}/chat/completions`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            model: 'meta/llama-3.1-8b-instruct',
+            messages: [{ role: 'user', content: 'Hi' }],
+            max_tokens: 1,
+          }),
+          signal: AbortSignal.timeout(20000),
+        });
+      }
+
+      if (response.ok) {
+        res.json({ ok: true, message: 'Clé valide.' });
+      } else if (response.status === 401) {
+        res.json({ ok: false, message: 'Clé refusée (invalide ou expirée).' });
+      } else if (response.status === 403 && service === 'deepgram') {
+        res.json({ ok: true, message: 'Clé reconnue (droits limités).' });
+      } else if (response.status === 429) {
+        res.json({ ok: true, message: 'Clé valide, mais sa limite gratuite est atteinte pour le moment.' });
+      } else {
+        res.json({ ok: false, message: `Réponse inattendue du service (${response.status}).` });
+      }
+    } catch {
+      res.status(502).json({ ok: false, message: 'Impossible de joindre le service pour le moment.' });
     }
   });
 

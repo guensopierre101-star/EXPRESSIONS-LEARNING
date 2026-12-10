@@ -159,6 +159,32 @@ service cloud.firestore {
       allow delete: if isValidId(userId) && isAdmin() && userId != request.auth.uid;
     }
 
+    function isValidKeyField(data, field) {
+      return !(field in data.keys())
+        || (data[field] is string && data[field].size() <= 400);
+    }
+
+    function isValidUserKeys(data, userId) {
+      return data.keys().hasAll(['ownerId', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'gemini', 'groq', 'deepgram', 'nvidia', 'updatedAt'])
+        && data.ownerId == userId
+        && data.updatedAt == request.time
+        && isValidKeyField(data, 'gemini')
+        && isValidKeyField(data, 'groq')
+        && isValidKeyField(data, 'deepgram')
+        && isValidKeyField(data, 'nvidia');
+    }
+
+    // Clés API personnelles : lisibles et modifiables uniquement par leur propriétaire.
+    match /users/{userId}/settings/apiKeys {
+      allow get: if isValidId(userId) && isOwner(userId) && (isAdmin() || isApprovedUser(userId));
+      allow create, update: if isValidId(userId)
+        && isOwner(userId)
+        && (isAdmin() || isApprovedUser(userId))
+        && isValidUserKeys(incoming(), userId);
+      allow delete: if isValidId(userId) && isOwner(userId);
+    }
+
     match /users/{userId}/practiceHistory/{entryId} {
       allow get: if isValidId(userId) && isValidId(entryId) && isOwner(userId) && (isAdmin() || isApprovedUser(userId));
       allow list: if isValidId(userId) && isOwner(userId) && (isAdmin() || isApprovedUser(userId)) && resource.data.ownerId == request.auth.uid;

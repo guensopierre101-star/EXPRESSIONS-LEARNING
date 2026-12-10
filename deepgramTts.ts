@@ -1,3 +1,5 @@
+import { ALLOW_SERVER_KEYS, getRequestKey } from './userKeys.ts';
+
 export type DeepgramAura2Model =
   | 'aura-2-thalia-en'
   | 'aura-2-orion-en'
@@ -82,6 +84,9 @@ export function mapSpeakerToAura2Model(speaker: DeepgramCoachSpeaker): DeepgramA
 }
 
 export function getDeepgramApiKey(): string | null {
+  const ownKey = getRequestKey('deepgram');
+  if (ownKey) return ownKey;
+  if (!ALLOW_SERVER_KEYS) return null;
   const candidates = [
     process.env.DEEPGRAM_API_KEY,
     process.env.DEEPGRAM_KEY,
@@ -106,7 +111,7 @@ export async function synthesizeWithDeepgramAura2(options: {
 }): Promise<DeepgramSynthesisResult> {
   const apiKey = getDeepgramApiKey();
   if (!apiKey) {
-    throw new Error('La clé serveur DEEPGRAM_API_KEY n’est pas configurée.');
+    throw new Error('Votre clé Deepgram n’est pas configurée (menu « Mes clés API »).');
   }
 
   const cleanText = stripBracketedTags(options.text).slice(0, 1900);
