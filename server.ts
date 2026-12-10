@@ -35,8 +35,22 @@ const PORT = Number(process.env.PORT) || 3000;
 const GROQ_API_BASE = 'https://api.groq.com/openai/v1';
 const NVIDIA_API_BASE = 'https://integrate.api.nvidia.com/v1';
 const NVIDIA_NIM_MODELS = ['deepseek-ai/deepseek-v3.2', 'meta/llama-3.1-8b-instruct'] as const;
-const GEMINI_LITE_MODEL = 'gemini-2.5-flash-lite';
-const GEMINI_AUDIO_MODEL = 'gemini-2.5-flash';
+// Les modèles Gemini changent vite : on essaie dans l'ordre et on retient celui qui répond.
+// Surcharge possible via GEMINI_TEXT_MODEL / GEMINI_TTS_MODEL (variables d'environnement).
+function uniqueModels(list: Array<string | undefined>): string[] {
+  return [...new Set(list.map((m) => (m || '').trim()).filter(Boolean))];
+}
+const GEMINI_TEXT_MODELS = uniqueModels([
+  process.env.GEMINI_TEXT_MODEL,
+  'gemini-3.5-flash-lite',
+  'gemini-2.5-flash-lite',
+]);
+const GEMINI_TTS_MODELS = uniqueModels([
+  process.env.GEMINI_TTS_MODEL,
+  'gemini-3.8-flash-lite-tts',
+  'gemini-3.8-flash-tts',
+  'gemini-2.5-flash-preview-tts',
+]);
 
 type CoachVoiceEngine = 'deepgram-aura-2' | 'gemini-audio' | 'edge-neural';
 
@@ -154,6 +168,40 @@ function getGeminiClients(): GeminiClients | null {
   const clients = { ai, ttsAi };
   geminiClientsByKey.set(apiKey, clients);
   return clients;
+}
+
+type GeminiGenerateParams = Omit<
+  Parameters<GoogleGenAI['models']['generateContent']>[0],
+  'model'
+>;
+const workingGeminiModels = new Map<'text' | 'tts', string>();
+
+function isModelUnavailableError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /\b404\b|NOT_FOUND|no longer available|is not found|not supported for generateContent/i.test(msg);
+}
+
+async function generateWithGeminiModels(
+  ai: GoogleGenAI,
+  kind: 'text' | 'tts',
+  models: readonly string[],
+  params: GeminiGenerateParams
+) {
+  const remembered = workingGeminiModels.get(kind);
+  const ordered = remembered ? [remembered, ...models.filter((m) => m !== remembered)] : [...models];
+  let lastErr: unknown = null;
+  for (const model of ordered) {
+    try {
+      const response = await ai.models.generateContent({ ...params, model });
+      workingGeminiModels.set(kind, model);
+      return { response, model };
+    } catch (err) {
+      lastErr = err;
+      if (!isModelUnavailableError(err)) throw err;
+      console.warn(`[Gemini] modèle ${model} indisponible, essai du suivant.`);
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error('Aucun modèle Gemini disponible.');
 }
 
 const BRAIN_LABELS: Record<string, string> = {
@@ -302,20 +350,34 @@ async function synthesizeWithGeminiAudio(
   }
 
   const voiceName = mapSpeakerToGeminiVoice(speaker);
-  const response = await clients.ttsAi.models.generateContent({
-    model: GEMINI_AUDIO_MODEL,
-    contents: `Read the following English text aloud naturally, clearly, and calmly, word for word, without adding, skipping, or changing any words:\n\n${cleanText}`,
-    config: {
-      responseModalities: ['AUDIO'],
-      speechConfig: {
-        voiceConfig: {
-          prebuiltVoiceConfig: {
-            voiceName,
-          },
+  const ttsContents = `Read the following English text aloud naturally, clearly, and calmly, word for word, without adding, skipping, or changing any words:\n\n${cleanText}`;
+  // Deux formes de configuration vocale existent selon la génération du modèle TTS.
+  const speechConfigs = [
+    { voiceConfig: { prebuiltVoiceConfig: { voiceName } } },
+    { voiceConfig: { voice: voiceName } },
+  ];
+  let response: Awaited<ReturnType<typeof generateWithGeminiModels>>['response'] | null = null;
+  let ttsModel = GEMINI_TTS_MODELS[0];
+  let ttsError: unknown = null;
+  for (const speechConfig of speechConfigs) {
+    try {
+      const result = await generateWithGeminiModels(clients.ttsAi, 'tts', GEMINI_TTS_MODELS, {
+        contents: ttsContents,
+        config: {
+          responseModalities: ['AUDIO'],
+          speechConfig: speechConfig as never,
         },
-      },
-    },
-  });
+      });
+      response = result.response;
+      ttsModel = result.model;
+      break;
+    } catch (err) {
+      ttsError = err;
+    }
+  }
+  if (!response) {
+    throw ttsError instanceof Error ? ttsError : new Error('Gemini Audio indisponible.');
+  }
 
   const parts = response.candidates?.[0]?.content?.parts ?? [];
   const audioPart = parts.find(
@@ -335,7 +397,7 @@ async function synthesizeWithGeminiAudio(
   return {
     audioBase64: `data:${wrapped.mimeType};base64,${wrapped.buffer.toString('base64')}`,
     mimeType: wrapped.mimeType,
-    voiceModel: `${GEMINI_AUDIO_MODEL}:${voiceName}`,
+    voiceModel: `${ttsModel}:${voiceName}`,
   };
 }
 
@@ -510,8 +572,7 @@ async function generateOralCoachScriptWithGemini(expression: string): Promise<st
   if (!clients) {
     throw new Error('Clé Gemini indisponible pour la bascule de secours.');
   }
-  const response = await clients.ai.models.generateContent({
-    model: GEMINI_LITE_MODEL,
+  const { response } = await generateWithGeminiModels(clients.ai, 'text', GEMINI_TEXT_MODELS, {
     contents: `Item to explain: ${expression}\nIf this spelling is ALREADY valid English, start directly with "Vocabulary Word: ..." or "Expression: ..." (do NOT say "I think you meant..."). Only if there is an actual misspelling, say one short sentence fixing it and immediately teach the corrected word or expression itself. Match "Use this word when..." or "Use this expression when..." in "When to Use It".`,
     config: {
       systemInstruction: ORAL_COACH_SYSTEM_PROMPT,
@@ -682,7 +743,7 @@ async function generateOralCoachScript(
       return await generateOralCoachScriptWithGemini(expression);
     } catch (geminiErr) {
       const geminiMsg = geminiErr instanceof Error ? geminiErr.message : String(geminiErr);
-      errors.push(`gemini-2.5-flash-lite: ${geminiMsg}`);
+      errors.push(`gemini: ${geminiMsg}`);
     }
   }
 
@@ -985,8 +1046,7 @@ async function transcribeSpeechWithGemini(
     ? `Transcribe the spoken English in this audio verbatim. Context: English conversation practice session about "${cleanTarget}". Output ONLY the exact spoken words in English. If there is no intelligible English speech (only silence or background noise), output NO_SPEECH.`
     : 'Transcribe the spoken English in this audio verbatim. Output ONLY the exact spoken words in English. If there is no intelligible English speech (only silence or background noise), output NO_SPEECH.';
 
-  const response = await clients.ai.models.generateContent({
-    model: GEMINI_LITE_MODEL,
+  const { response } = await generateWithGeminiModels(clients.ai, 'text', GEMINI_TEXT_MODELS, {
     contents: [
       {
         inlineData: {
@@ -1069,8 +1129,7 @@ async function generateSpeakingCorrectionScriptWithGemini(
     throw new Error('Clé Gemini indisponible pour la correction de secours.');
   }
 
-  const response = await clients.ai.models.generateContent({
-    model: GEMINI_LITE_MODEL,
+  const { response } = await generateWithGeminiModels(clients.ai, 'text', GEMINI_TEXT_MODELS, {
     contents: `Target word or expression: ${expression}\nWhat the learner said: "${spokenText}"\nAnalyze the learner's exact words thoroughly. Do NOT be vague: quote what they said, clearly explain whether their meaning and grammar work or need fixing (and why), give a natural improved version of their exact idea, plus one more everyday example and a clear takeaway.`,
     config: {
       systemInstruction: SPEAKING_CORRECTION_SYSTEM_PROMPT,
@@ -1174,7 +1233,7 @@ async function generateSpeakingCorrectionScript(
       return await generateSpeakingCorrectionScriptWithGemini(expression, spokenText);
     } catch (geminiErr) {
       const geminiMsg = geminiErr instanceof Error ? geminiErr.message : String(geminiErr);
-      errors.push(`gemini-2.5-flash-lite: ${geminiMsg}`);
+      errors.push(`gemini: ${geminiMsg}`);
     }
   }
 
