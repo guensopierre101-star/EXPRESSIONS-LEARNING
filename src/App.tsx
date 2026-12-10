@@ -465,6 +465,57 @@ const API_KEY_FIELDS: {
   },
 ];
 
+type BrainChoice = 'groq' | 'gemini' | 'nvidia';
+type VoiceChoice = 'deepgram-aura-2' | 'gemini-audio' | 'edge-neural';
+
+interface EnginePrefs {
+  auto: boolean;
+  brain: BrainChoice;
+  voice: VoiceChoice;
+}
+
+const ENGINE_PREFS_STORAGE_KEY = 'expression_coach_engines';
+const DEFAULT_ENGINE_PREFS: EnginePrefs = { auto: true, brain: 'groq', voice: 'deepgram-aura-2' };
+
+const BRAIN_OPTIONS: { id: BrainChoice; name: string; hint: string; key: ApiKeyService }[] = [
+  { id: 'groq', name: 'Groq', hint: 'Très rapide', key: 'groq' },
+  { id: 'gemini', name: 'Gemini', hint: 'Très précis', key: 'gemini' },
+  { id: 'nvidia', name: 'NVIDIA NIM', hint: 'Modèles ouverts', key: 'nvidia' },
+];
+
+const VOICE_OPTIONS: { id: VoiceChoice; name: string; hint: string; key: ApiKeyService | null }[] = [
+  { id: 'deepgram-aura-2', name: 'Deepgram Aura-2', hint: 'Voix naturelle', key: 'deepgram' },
+  { id: 'gemini-audio', name: 'Gemini Audio', hint: 'Voix Gemini', key: 'gemini' },
+  { id: 'edge-neural', name: 'Edge Neural', hint: 'Gratuit, sans clé', key: null },
+];
+
+function readEnginePrefs(): EnginePrefs {
+  try {
+    const raw = window.localStorage.getItem(ENGINE_PREFS_STORAGE_KEY);
+    if (!raw) return DEFAULT_ENGINE_PREFS;
+    const parsed = JSON.parse(raw) as Partial<EnginePrefs>;
+    return {
+      auto: parsed.auto !== false,
+      brain: BRAIN_OPTIONS.some((o) => o.id === parsed.brain)
+        ? (parsed.brain as BrainChoice)
+        : DEFAULT_ENGINE_PREFS.brain,
+      voice: VOICE_OPTIONS.some((o) => o.id === parsed.voice)
+        ? (parsed.voice as VoiceChoice)
+        : DEFAULT_ENGINE_PREFS.voice,
+    };
+  } catch {
+    return DEFAULT_ENGINE_PREFS;
+  }
+}
+
+function buildRequestHeaders(keys: UserApiKeys, prefs: EnginePrefs): Record<string, string> {
+  return {
+    ...buildKeyHeaders(keys),
+    'x-brain-engine': prefs.auto ? 'auto' : prefs.brain,
+    'x-voice-engine': prefs.auto ? 'auto' : prefs.voice,
+  };
+}
+
 function buildKeyHeaders(keys: UserApiKeys): Record<string, string> {
   const headers: Record<string, string> = {};
   if (keys.gemini) headers['x-user-gemini-key'] = keys.gemini;
@@ -517,6 +568,8 @@ export default function App() {
   const [adminActionUid, setAdminActionUid] = useState<string | null>(null);
   const [userKeys, setUserKeys] = useState<UserApiKeys>({});
   const userKeysRef = useRef<UserApiKeys>({});
+  const [enginePrefs, setEnginePrefs] = useState<EnginePrefs>(() => readEnginePrefs());
+  const enginePrefsRef = useRef<EnginePrefs>(enginePrefs);
   const [keysLoaded, setKeysLoaded] = useState(false);
   const [keysOpen, setKeysOpen] = useState(false);
   const [keyDrafts, setKeyDrafts] = useState<UserApiKeys>({});
@@ -717,6 +770,20 @@ export default function App() {
       active = false;
     };
   }, [authUser, isAccessApproved]);
+
+  const updateEnginePrefs = (patch: Partial<EnginePrefs>) => {
+    const next = { ...enginePrefsRef.current, ...patch };
+    enginePrefsRef.current = next;
+    setEnginePrefs(next);
+    try {
+      window.localStorage.setItem(ENGINE_PREFS_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // Ignore storage access errors
+    }
+    // Le moteur change : les audios mis en cache par l'ancien moteur ne doivent plus être réutilisés.
+    sentenceCacheRef.current.clear();
+    inFlightSentenceRef.current.clear();
+  };
 
   const handleTestKey = async (service: ApiKeyService) => {
     const key = (keyDrafts[service] || '').trim();
@@ -919,7 +986,7 @@ export default function App() {
       const requestPromise = (async (): Promise<CachedSentenceAudio> => {
         const response = await fetch('/api/tts', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', ...buildKeyHeaders(userKeysRef.current) },
+          headers: { 'Content-Type': 'application/json', ...buildRequestHeaders(userKeysRef.current, enginePrefsRef.current) },
           body: JSON.stringify({
             text,
             speaker: targetSpeaker,
@@ -1112,7 +1179,7 @@ export default function App() {
     try {
       const response = await fetch('/api/coach-audio', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...buildKeyHeaders(userKeysRef.current) },
+        headers: { 'Content-Type': 'application/json', ...buildRequestHeaders(userKeysRef.current, enginePrefsRef.current) },
         body: JSON.stringify({
           expression: cleaned,
           speaker,
@@ -1215,7 +1282,7 @@ export default function App() {
     try {
       const response = await fetch('/api/practice-speaking', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...buildKeyHeaders(userKeysRef.current) },
+        headers: { 'Content-Type': 'application/json', ...buildRequestHeaders(userKeysRef.current, enginePrefsRef.current) },
         body: JSON.stringify(bodyPayload),
       });
 
@@ -2315,6 +2382,104 @@ export default function App() {
               <p className="text-xs text-slate-500">
                 {activeSpeakerOption.name} · {activeSpeakerOption.tag}, {activeSpeakerOption.description}
               </p>
+            </div>
+
+            <div className="space-y-3 border-t border-slate-100 pt-4">
+              <div className="flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <h3 className="text-xs font-semibold text-slate-900">
+                    Moteurs IA (Cerveau &amp; Voix)
+                  </h3>
+                  <p className="text-[11px] text-slate-500 leading-relaxed">
+                    {enginePrefs.auto
+                      ? 'Automatique : l’app choisit et bascule seule en cas de panne.'
+                      : 'Manuel : seuls les moteurs choisis ci-dessous sont utilisés.'}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={enginePrefs.auto}
+                  onClick={() => updateEnginePrefs({ auto: !enginePrefs.auto })}
+                  className={`min-h-[40px] px-3 rounded-xl text-xs font-semibold border whitespace-nowrap shrink-0 transition-colors ${
+                    enginePrefs.auto
+                      ? 'bg-blue-600 border-blue-600 text-white'
+                      : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                  }`}
+                >
+                  {enginePrefs.auto ? 'Automatique activé' : 'Revenir en automatique'}
+                </button>
+              </div>
+
+              <div className={enginePrefs.auto ? 'opacity-50' : ''}>
+                <span className="block text-xs font-medium text-slate-700 mb-1.5">
+                  Cerveau (explications et corrections)
+                </span>
+                <div
+                  role="radiogroup"
+                  aria-label="Cerveau"
+                  className="grid grid-cols-3 gap-1 p-1 bg-slate-100 rounded-xl"
+                >
+                  {BRAIN_OPTIONS.map((opt) => {
+                    const selected = !enginePrefs.auto && enginePrefs.brain === opt.id;
+                    const missing = !userKeys[opt.key];
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        role="radio"
+                        aria-checked={selected}
+                        onClick={() => updateEnginePrefs({ auto: false, brain: opt.id })}
+                        className={`min-h-[52px] px-1.5 rounded-lg text-xs font-medium transition-colors ${
+                          selected
+                            ? 'bg-white text-slate-900 shadow-xs'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        <span className="block font-semibold">{opt.name}</span>
+                        <span className={`block text-[10px] ${missing ? 'text-amber-600' : 'text-slate-500'}`}>
+                          {missing ? 'clé manquante' : opt.hint}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className={enginePrefs.auto ? 'opacity-50' : ''}>
+                <span className="block text-xs font-medium text-slate-700 mb-1.5">
+                  Voix (lecture audio)
+                </span>
+                <div
+                  role="radiogroup"
+                  aria-label="Voix"
+                  className="grid grid-cols-3 gap-1 p-1 bg-slate-100 rounded-xl"
+                >
+                  {VOICE_OPTIONS.map((opt) => {
+                    const selected = !enginePrefs.auto && enginePrefs.voice === opt.id;
+                    const missing = opt.key !== null && !userKeys[opt.key];
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        role="radio"
+                        aria-checked={selected}
+                        onClick={() => updateEnginePrefs({ auto: false, voice: opt.id })}
+                        className={`min-h-[52px] px-1.5 rounded-lg text-xs font-medium transition-colors ${
+                          selected
+                            ? 'bg-white text-slate-900 shadow-xs'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        <span className="block font-semibold">{opt.name}</span>
+                        <span className={`block text-[10px] ${missing ? 'text-amber-600' : 'text-slate-500'}`}>
+                          {missing ? 'clé manquante' : opt.hint}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
             </div>
 
             <div className="space-y-2 border-t border-slate-100 pt-4">

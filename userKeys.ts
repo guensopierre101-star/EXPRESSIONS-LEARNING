@@ -4,6 +4,24 @@ import type { NextFunction, Request, Response } from 'express';
 export type ApiKeyService = 'gemini' | 'groq' | 'deepgram' | 'nvidia';
 export type RequestApiKeys = Partial<Record<ApiKeyService, string>>;
 
+/** Moteur « Cerveau » (texte) et « Voix » choisis par l'utilisateur. 'auto' = ordre de secours automatique. */
+export type BrainEngine = 'auto' | 'groq' | 'gemini' | 'nvidia';
+export type VoiceEngineChoice = 'auto' | 'deepgram-aura-2' | 'gemini-audio' | 'edge-neural';
+
+interface RequestContext {
+  keys: RequestApiKeys;
+  brain: BrainEngine;
+  voice: VoiceEngineChoice;
+}
+
+const BRAIN_VALUES: readonly BrainEngine[] = ['auto', 'groq', 'gemini', 'nvidia'];
+const VOICE_VALUES: readonly VoiceEngineChoice[] = [
+  'auto',
+  'deepgram-aura-2',
+  'gemini-audio',
+  'edge-neural',
+];
+
 export const API_KEY_SERVICES: readonly ApiKeyService[] = [
   'gemini',
   'groq',
@@ -26,7 +44,7 @@ const KEY_HEADERS: Record<ApiKeyService, string> = {
  */
 export const ALLOW_SERVER_KEYS = process.env.ALLOW_SERVER_KEYS === 'true';
 
-const store = new AsyncLocalStorage<RequestApiKeys>();
+const store = new AsyncLocalStorage<RequestContext>();
 
 const KEY_PATTERN = /^[A-Za-z0-9._~+/=-]{8,400}$/;
 
@@ -52,9 +70,33 @@ export function withUserKeys(req: Request, _res: Response, next: NextFunction): 
     const cleaned = sanitizeUserKey(raw);
     if (cleaned) keys[service] = cleaned;
   }
-  store.run(keys, () => next());
+
+  const brainRaw = req.headers['x-brain-engine'];
+  const voiceRaw = req.headers['x-voice-engine'];
+  const brainValue = (Array.isArray(brainRaw) ? brainRaw[0] : brainRaw) as BrainEngine | undefined;
+  const voiceValue = (Array.isArray(voiceRaw) ? voiceRaw[0] : voiceRaw) as
+    | VoiceEngineChoice
+    | undefined;
+  const brain = brainValue && BRAIN_VALUES.includes(brainValue) ? brainValue : 'auto';
+  const voice = voiceValue && VOICE_VALUES.includes(voiceValue) ? voiceValue : 'auto';
+
+  store.run({ keys, brain, voice }, () => next());
 }
 
 export function getRequestKey(service: ApiKeyService): string | null {
-  return store.getStore()?.[service] ?? null;
+  return store.getStore()?.keys[service] ?? null;
+}
+
+export function getPreferredBrain(): BrainEngine {
+  return store.getStore()?.brain ?? 'auto';
+}
+
+export function getPreferredVoice(): VoiceEngineChoice {
+  return store.getStore()?.voice ?? 'auto';
+}
+
+/** Vrai si ce moteur « Cerveau » peut être utilisé (mode auto = tous ; mode manuel = seulement celui choisi). */
+export function brainAllows(engine: Exclude<BrainEngine, 'auto'>): boolean {
+  const pref = getPreferredBrain();
+  return pref === 'auto' || pref === engine;
 }

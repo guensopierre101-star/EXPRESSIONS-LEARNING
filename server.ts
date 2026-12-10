@@ -19,6 +19,9 @@ import {
 import type { DeepgramCoachSpeaker } from './deepgramTts.ts';
 import {
   ALLOW_SERVER_KEYS,
+  brainAllows,
+  getPreferredBrain,
+  getPreferredVoice,
   getRequestKey,
   sanitizeUserKey,
   withUserKeys,
@@ -151,6 +154,24 @@ function getGeminiClients(): GeminiClients | null {
   const clients = { ai, ttsAi };
   geminiClientsByKey.set(apiKey, clients);
   return clients;
+}
+
+const BRAIN_LABELS: Record<string, string> = {
+  groq: 'Groq',
+  gemini: 'Gemini',
+  nvidia: 'NVIDIA NIM',
+};
+
+/** Message clair quand l'utilisateur a choisi un moteur précis qui ne répond pas ou n'a pas de clé. */
+function manualBrainHint(): string | null {
+  const pref = getPreferredBrain();
+  if (pref === 'auto') return null;
+  return `Le moteur « ${BRAIN_LABELS[pref]} » est choisi mais indisponible. Vérifiez sa clé dans « Mes clés API » ou repassez en mode Automatique dans Paramètres.`;
+}
+
+function getVoiceOrder(): CoachVoiceEngine[] {
+  const pref = getPreferredVoice();
+  return pref === 'auto' ? ['deepgram-aura-2', 'gemini-audio', 'edge-neural'] : [pref];
 }
 
 function isRateLimitError(err: unknown): boolean {
@@ -582,7 +603,7 @@ async function generateOralCoachScript(
   const errors: string[] = [];
   const userPrompt = `Item to explain: ${expression}\nIf this spelling is ALREADY valid English, start directly with "Vocabulary Word: ..." or "Expression: ..." (do NOT say "I think you meant..."). Only if there is an actual misspelling, say one short sentence fixing it and immediately teach the corrected word or expression itself. Match "Use this word when..." or "Use this expression when..." in "When to Use It".`;
 
-  if (groqApiKey) {
+  if (groqApiKey && brainAllows('groq')) {
     const modelsToTry = await getAvailableGroqChatModels(groqApiKey);
 
     for (const model of modelsToTry.slice(0, 4)) {
@@ -650,7 +671,7 @@ async function generateOralCoachScript(
     }
   }
 
-  if (getGeminiClients()) {
+  if (brainAllows('gemini') && getGeminiClients()) {
     try {
       if (errors.length > 0) {
         console.warn(
@@ -666,7 +687,7 @@ async function generateOralCoachScript(
   }
 
   const nvidiaApiKey = getNvidiaApiKey();
-  if (nvidiaApiKey) {
+  if (nvidiaApiKey && brainAllows('nvidia')) {
     try {
       console.warn(
         '[LLM] Groq et Gemini indisponibles/saturés, bascule vers NVIDIA NIM:',
@@ -687,7 +708,7 @@ async function generateOralCoachScript(
   }
 
   console.error('[LLM] Échec sur tous les fournisseurs:', errors.join(' | '));
-  throw new Error(errors[0] || 'Impossible de générer l’explication vocale.');
+  throw new Error(errors[0] || manualBrainHint() || 'Impossible de générer l’explication vocale.');
 }
 
 const SPEAKING_CORRECTION_SYSTEM_PROMPT = `You are a patient, attentive, and practical English speaking coach for a beginner learner.
@@ -1008,34 +1029,34 @@ async function transcribeLearnerSpeech(
   mimeType: string,
   targetExpression: string
 ): Promise<string> {
-  let groqError: Error | null = null;
+  // Groq Whisper et Gemini savent transcrire ; NVIDIA NIM ne transcrit pas.
+  // Si l'utilisateur a choisi Gemini comme cerveau, on essaie Gemini d'abord.
+  const order: Array<'groq' | 'gemini'> =
+    getPreferredBrain() === 'gemini' ? ['gemini', 'groq'] : ['groq', 'gemini'];
+  let lastError: Error | null = null;
+  let rateLimited = false;
 
-  if (groqApiKey) {
+  for (const engine of order) {
     try {
-      return await transcribeSpeechWithGroq(groqApiKey, audioBuffer, mimeType, targetExpression);
-    } catch (err) {
-      groqError = err instanceof Error ? err : new Error(String(err));
-      console.warn('[STT] Groq Whisper indisponible, bascule vers Gemini:', groqError.message);
-    }
-  }
-
-  if (getGeminiClients()) {
-    try {
+      if (engine === 'groq') {
+        if (!groqApiKey) continue;
+        return await transcribeSpeechWithGroq(groqApiKey, audioBuffer, mimeType, targetExpression);
+      }
+      if (!getGeminiClients()) continue;
       return await transcribeSpeechWithGemini(audioBuffer, mimeType, targetExpression);
-    } catch (geminiErr) {
-      const geminiMessage = geminiErr instanceof Error ? geminiErr.message : String(geminiErr);
-      const is429 = isRateLimitError(groqError) || isRateLimitError(geminiErr);
-      throw new SttServiceError(
-        geminiMessage || groqError?.message || 'Service de transcription indisponible.',
-        is429
-      );
+    } catch (err) {
+      lastError = err instanceof Error ? err : new Error(String(err));
+      rateLimited = rateLimited || isRateLimitError(err);
+      console.warn(`[STT] ${engine} indisponible:`, lastError.message);
     }
   }
 
-  if (groqError) {
-    throw new SttServiceError(groqError.message, isRateLimitError(groqError));
+  if (lastError) {
+    throw new SttServiceError(
+      lastError.message || 'Service de transcription indisponible.',
+      rateLimited
+    );
   }
-
   throw new SttServiceError('Aucun service de transcription configuré.', false);
 }
 
@@ -1077,7 +1098,7 @@ async function generateSpeakingCorrectionScript(
   const errors: string[] = [];
   const userPrompt = `Target word or expression: ${expression}\nWhat the learner said: "${spokenText}"\nAnalyze the learner's exact words thoroughly. Do NOT be vague: quote what they said, clearly explain whether their meaning and grammar work or need fixing (and why), give a natural improved version of their exact idea, plus one more everyday example and a clear takeaway.`;
 
-  if (groqApiKey) {
+  if (groqApiKey && brainAllows('groq')) {
     const modelsToTry = await getAvailableGroqChatModels(groqApiKey);
 
     for (const model of modelsToTry.slice(0, 4)) {
@@ -1142,7 +1163,7 @@ async function generateSpeakingCorrectionScript(
     }
   }
 
-  if (getGeminiClients()) {
+  if (brainAllows('gemini') && getGeminiClients()) {
     try {
       if (errors.length > 0) {
         console.warn(
@@ -1158,7 +1179,7 @@ async function generateSpeakingCorrectionScript(
   }
 
   const nvidiaApiKey = getNvidiaApiKey();
-  if (nvidiaApiKey) {
+  if (nvidiaApiKey && brainAllows('nvidia')) {
     try {
       console.warn(
         '[LLM] Correction Groq et Gemini indisponibles/saturés, bascule vers NVIDIA NIM:',
@@ -1179,7 +1200,7 @@ async function generateSpeakingCorrectionScript(
   }
 
   console.error('[LLM] Échec sur correction orale:', errors.join(' | '));
-  throw new Error(errors[0] || 'Impossible de générer la correction du coach.');
+  throw new Error(errors[0] || manualBrainHint() || 'Impossible de générer la correction du coach.');
 }
 
 function storeInBoundedMap<T>(map: Map<string, T>, max: number, key: string, value: T): void {
@@ -1358,15 +1379,16 @@ async function startServer() {
     const scriptOnly = req.body?.scriptOnly === true;
 
     const exprKey = expression.toLowerCase();
+    const scriptKey = `${getPreferredBrain()}::${exprKey}`;
 
     if (scriptOnly) {
       try {
-        let script = coachScriptCache.get(exprKey);
+        let script = coachScriptCache.get(scriptKey);
         let cachedScript = true;
         if (!script) {
           cachedScript = false;
           script = await generateOralCoachScript(groqApiKey, expression);
-          storeInBoundedMap(coachScriptCache, MAX_COACH_CACHE, exprKey, script);
+          storeInBoundedMap(coachScriptCache, MAX_COACH_CACHE, scriptKey, script);
         }
         res.setHeader('Cache-Control', 'no-store');
         res.json({
@@ -1385,7 +1407,7 @@ async function startServer() {
       }
     }
 
-    const cacheKey = `${speaker}::${exprKey}`;
+    const cacheKey = `${speaker}::${getPreferredVoice()}::${scriptKey}`;
     const cached = coachAudioCache.get(cacheKey);
     if (cached) {
       res.setHeader('Cache-Control', 'no-store');
@@ -1394,74 +1416,70 @@ async function startServer() {
     }
 
     try {
-      let script = coachScriptCache.get(exprKey);
+      let script = coachScriptCache.get(scriptKey);
       if (!script) {
         script = await generateOralCoachScript(groqApiKey, expression);
-        storeInBoundedMap(coachScriptCache, MAX_COACH_CACHE, exprKey, script);
+        storeInBoundedMap(coachScriptCache, MAX_COACH_CACHE, scriptKey, script);
       }
       const sentenceTexts = splitScriptIntoSentenceTexts(script);
       if (sentenceTexts.length === 0) {
         throw new Error('Aucune phrase exploitable générée pour le coach.');
       }
 
-      try {
-        const dg = await synthesizeWithDeepgramAura2({
-          text: script,
-          speaker,
-          timeoutMs: 25000,
-        });
-
-        const result: CachedCoachPayload = {
-          engine: 'deepgram-aura-2',
-          speaker,
-          voiceModel: dg.model,
-          fullAudioBase64: dg.audioBase64,
-          fullMimeType: dg.mimeType,
-          sentences: sentenceTexts.map((text) => ({ text })),
-        };
-        storeInCoachCache(cacheKey, result);
-        res.setHeader('Cache-Control', 'no-store');
-        res.json(result);
-        return;
-      } catch (dgErr) {
-        const dgMsg = dgErr instanceof Error ? dgErr.message : String(dgErr);
-        console.warn('[TTS] Deepgram Aura-2 indisponible, bascule vers Gemini Audio:', dgMsg);
-
+      let lastVoiceErr: unknown = null;
+      for (const engine of getVoiceOrder()) {
         try {
-          const geminiAudio = await synthesizeWithGeminiAudio(script, speaker);
-          const result: CachedCoachPayload = {
-            engine: 'gemini-audio',
-            speaker,
-            voiceModel: geminiAudio.voiceModel,
-            fullAudioBase64: geminiAudio.audioBase64,
-            fullMimeType: geminiAudio.mimeType,
-            sentences: sentenceTexts.map((text) => ({ text })),
-          };
+          let result: CachedCoachPayload;
+          if (engine === 'deepgram-aura-2') {
+            const dg = await synthesizeWithDeepgramAura2({
+              text: script,
+              speaker,
+              timeoutMs: 25000,
+            });
+            result = {
+              engine,
+              speaker,
+              voiceModel: dg.model,
+              fullAudioBase64: dg.audioBase64,
+              fullMimeType: dg.mimeType,
+              sentences: sentenceTexts.map((text) => ({ text })),
+            };
+          } else if (engine === 'gemini-audio') {
+            const geminiAudio = await synthesizeWithGeminiAudio(script, speaker);
+            result = {
+              engine,
+              speaker,
+              voiceModel: geminiAudio.voiceModel,
+              fullAudioBase64: geminiAudio.audioBase64,
+              fullMimeType: geminiAudio.mimeType,
+              sentences: sentenceTexts.map((text) => ({ text })),
+            };
+          } else {
+            const edgeVoice = mapSpeakerToEdgeFallbackVoice(speaker);
+            const edgeSentences = await synthesizeEdgeCoachLesson(script, edgeVoice, '+0%');
+            if (edgeSentences.length === 0) {
+              throw new Error('Aucun flux audio retourné par le moteur vocal Edge.');
+            }
+            result = {
+              engine,
+              speaker,
+              voiceModel: edgeVoice,
+              sentences: edgeSentences,
+            };
+          }
           storeInCoachCache(cacheKey, result);
           res.setHeader('Cache-Control', 'no-store');
           res.json(result);
           return;
-        } catch (geminiErr) {
-          const geminiMsg = geminiErr instanceof Error ? geminiErr.message : String(geminiErr);
-          console.warn('[TTS] Gemini Audio indisponible, bascule vers Edge Neural (+0%):', geminiMsg);
-
-          const edgeVoice = mapSpeakerToEdgeFallbackVoice(speaker);
-          const edgeSentences = await synthesizeEdgeCoachLesson(script, edgeVoice, '+0%');
-          if (edgeSentences.length === 0) {
-            throw new Error('Aucun flux audio retourné par le moteur vocal de secours.');
-          }
-
-          const result: CachedCoachPayload = {
-            engine: 'edge-neural',
-            speaker,
-            voiceModel: edgeVoice,
-            sentences: edgeSentences,
-          };
-          storeInCoachCache(cacheKey, result);
-          res.setHeader('Cache-Control', 'no-store');
-          res.json(result);
+        } catch (voiceErr) {
+          lastVoiceErr = voiceErr;
+          const voiceMsg = voiceErr instanceof Error ? voiceErr.message : String(voiceErr);
+          console.warn(`[TTS] ${engine} indisponible:`, voiceMsg);
         }
       }
+      throw lastVoiceErr instanceof Error
+        ? lastVoiceErr
+        : new Error('Aucun moteur vocal disponible.');
     } catch (err) {
       const message =
         err instanceof Error
@@ -1480,7 +1498,7 @@ async function startServer() {
     }
 
     const speaker = resolveDeepgramSpeaker(req.body?.speaker);
-    const ttsCacheKey = `${speaker}::${cleaned}`;
+    const ttsCacheKey = `${getPreferredVoice()}::${speaker}::${cleaned}`;
 
     const cachedTts = ttsAudioCache.get(ttsCacheKey);
     if (cachedTts) {
@@ -1493,36 +1511,33 @@ async function startServer() {
       let pending = inFlightTtsRequests.get(ttsCacheKey);
       if (!pending) {
         pending = (async (): Promise<CachedTtsPayload> => {
-          try {
-            const dg = await synthesizeWithDeepgramAura2({
-              text: cleaned,
-              speaker,
-              timeoutMs: 20000,
-            });
-            return {
-              audioBase64: dg.audioBase64,
-              mimeType: dg.mimeType,
-              speaker,
-              voiceModel: dg.model,
-              engine: 'deepgram-aura-2',
-            };
-          } catch (dgErr) {
-            const dgMsg = dgErr instanceof Error ? dgErr.message : String(dgErr);
-            console.warn('[TTS] /api/tts Deepgram Aura-2 indisponible, bascule Gemini Audio:', dgMsg);
-
+          let lastVoiceErr: unknown = null;
+          for (const engine of getVoiceOrder()) {
             try {
-              const geminiAudio = await synthesizeWithGeminiAudio(cleaned, speaker);
-              return {
-                audioBase64: geminiAudio.audioBase64,
-                mimeType: geminiAudio.mimeType,
-                speaker,
-                voiceModel: geminiAudio.voiceModel,
-                engine: 'gemini-audio',
-              };
-            } catch (geminiErr) {
-              const geminiMsg = geminiErr instanceof Error ? geminiErr.message : String(geminiErr);
-              console.warn('[TTS] /api/tts Gemini Audio indisponible, bascule Edge (+0%):', geminiMsg);
-
+              if (engine === 'deepgram-aura-2') {
+                const dg = await synthesizeWithDeepgramAura2({
+                  text: cleaned,
+                  speaker,
+                  timeoutMs: 20000,
+                });
+                return {
+                  audioBase64: dg.audioBase64,
+                  mimeType: dg.mimeType,
+                  speaker,
+                  voiceModel: dg.model,
+                  engine,
+                };
+              }
+              if (engine === 'gemini-audio') {
+                const geminiAudio = await synthesizeWithGeminiAudio(cleaned, speaker);
+                return {
+                  audioBase64: geminiAudio.audioBase64,
+                  mimeType: geminiAudio.mimeType,
+                  speaker,
+                  voiceModel: geminiAudio.voiceModel,
+                  engine,
+                };
+              }
               const edgeVoice = mapSpeakerToEdgeFallbackVoice(speaker);
               const { audioBase64, mimeType } = await synthesizeEdgeSpeech(cleaned, edgeVoice, '+0%');
               return {
@@ -1530,10 +1545,17 @@ async function startServer() {
                 mimeType,
                 speaker,
                 voiceModel: edgeVoice,
-                engine: 'edge-neural',
+                engine,
               };
+            } catch (voiceErr) {
+              lastVoiceErr = voiceErr;
+              const voiceMsg = voiceErr instanceof Error ? voiceErr.message : String(voiceErr);
+              console.warn(`[TTS] /api/tts ${engine} indisponible:`, voiceMsg);
             }
           }
+          throw lastVoiceErr instanceof Error
+            ? lastVoiceErr
+            : new Error('Aucun moteur vocal disponible.');
         })().finally(() => {
           inFlightTtsRequests.delete(ttsCacheKey);
         });
