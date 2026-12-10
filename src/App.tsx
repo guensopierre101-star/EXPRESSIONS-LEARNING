@@ -6,6 +6,7 @@ import {
   ChevronUp,
   Clock,
   History,
+  KeyRound,
   Loader2,
   LogIn,
   LogOut,
@@ -30,7 +31,9 @@ import {
   ensureUserAccessProfile,
   isAdminUser,
   loadCloudPracticeHistory,
+  loadUserApiKeys,
   recordCloudPractice,
+  saveUserApiKeys,
   signInWithGoogle,
   signOutUser,
   subscribeAllAccessRequests,
@@ -40,7 +43,9 @@ import {
   updateUserAccessStatus,
   type AccessRequestRecord,
   type AccessStatus,
+  type ApiKeyService,
   type PracticeHistoryItem,
+  type UserApiKeys,
 } from './firebase';
 
 type CoachSpeakerId =
@@ -418,6 +423,57 @@ function splitCoachingParagraphsToSentences(script: string): string[] {
   return chunks;
 }
 
+const API_KEY_FIELDS: {
+  id: ApiKeyService;
+  label: string;
+  hint: string;
+  url: string;
+  urlLabel: string;
+  required: boolean;
+}[] = [
+  {
+    id: 'gemini',
+    label: 'Gemini',
+    hint: 'Correction, transcription de secours, voix de secours.',
+    url: 'https://aistudio.google.com/apikey',
+    urlLabel: 'aistudio.google.com/apikey',
+    required: true,
+  },
+  {
+    id: 'groq',
+    label: 'Groq',
+    hint: 'Coach principal et transcription de votre voix.',
+    url: 'https://console.groq.com/keys',
+    urlLabel: 'console.groq.com/keys',
+    required: false,
+  },
+  {
+    id: 'deepgram',
+    label: 'Deepgram',
+    hint: 'Voix Aura-2 du coach (sinon voix de secours).',
+    url: 'https://console.deepgram.com',
+    urlLabel: 'console.deepgram.com',
+    required: false,
+  },
+  {
+    id: 'nvidia',
+    label: 'NVIDIA NIM',
+    hint: 'Dernier secours si Groq et Gemini sont saturés.',
+    url: 'https://build.nvidia.com',
+    urlLabel: 'build.nvidia.com',
+    required: false,
+  },
+];
+
+function buildKeyHeaders(keys: UserApiKeys): Record<string, string> {
+  const headers: Record<string, string> = {};
+  if (keys.gemini) headers['x-user-gemini-key'] = keys.gemini;
+  if (keys.groq) headers['x-user-groq-key'] = keys.groq;
+  if (keys.deepgram) headers['x-user-deepgram-key'] = keys.deepgram;
+  if (keys.nvidia) headers['x-user-nvidia-key'] = keys.nvidia;
+  return headers;
+}
+
 export default function App() {
   const [expression, setExpression] = useState('');
   const [speaker, setSpeaker] = useState<CoachSpeakerId>(() => readSavedSpeaker());
@@ -459,6 +515,16 @@ export default function App() {
   const [adminOpen, setAdminOpen] = useState(false);
   const [accessRequests, setAccessRequests] = useState<AccessRequestRecord[]>([]);
   const [adminActionUid, setAdminActionUid] = useState<string | null>(null);
+  const [userKeys, setUserKeys] = useState<UserApiKeys>({});
+  const userKeysRef = useRef<UserApiKeys>({});
+  const [keysLoaded, setKeysLoaded] = useState(false);
+  const [keysOpen, setKeysOpen] = useState(false);
+  const [keyDrafts, setKeyDrafts] = useState<UserApiKeys>({});
+  const [keyTests, setKeyTests] = useState<
+    Partial<Record<ApiKeyService, { busy: boolean; ok?: boolean; message?: string }>>
+  >({});
+  const [keysSaving, setKeysSaving] = useState(false);
+  const [keysMessage, setKeysMessage] = useState<string | null>(null);
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
@@ -624,6 +690,87 @@ export default function App() {
   }, [authUser, isAccessApproved]);
 
   useEffect(() => {
+    if (!authUser || !isAccessApproved) {
+      userKeysRef.current = {};
+      setUserKeys({});
+      setKeyDrafts({});
+      setKeysLoaded(false);
+      return;
+    }
+    let active = true;
+    void (async () => {
+      try {
+        const loaded = await loadUserApiKeys(authUser.uid);
+        if (!active) return;
+        userKeysRef.current = loaded;
+        setUserKeys(loaded);
+        setKeyDrafts(loaded);
+        if (!loaded.gemini && !loaded.groq) setKeysOpen(true);
+      } catch {
+        if (!active) return;
+        setKeysMessage('Impossible de charger vos clés pour le moment.');
+      } finally {
+        if (active) setKeysLoaded(true);
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [authUser, isAccessApproved]);
+
+  const handleTestKey = async (service: ApiKeyService) => {
+    const key = (keyDrafts[service] || '').trim();
+    if (!key) return;
+    setKeyTests((prev) => ({ ...prev, [service]: { busy: true } }));
+    try {
+      const response = await fetch('/api/test-key', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ service, key }),
+      });
+      const payload = (await response.json().catch(() => ({}))) as {
+        ok?: boolean;
+        message?: string;
+      };
+      setKeyTests((prev) => ({
+        ...prev,
+        [service]: {
+          busy: false,
+          ok: Boolean(payload.ok),
+          message: payload.message || 'Test impossible.',
+        },
+      }));
+    } catch {
+      setKeyTests((prev) => ({
+        ...prev,
+        [service]: { busy: false, ok: false, message: 'Test impossible pour le moment.' },
+      }));
+    }
+  };
+
+  const handleSaveKeys = async () => {
+    if (!authUser || keysSaving) return;
+    setKeysSaving(true);
+    setKeysMessage(null);
+    try {
+      const cleaned: UserApiKeys = {};
+      for (const field of API_KEY_FIELDS) {
+        const value = (keyDrafts[field.id] || '').trim();
+        if (value) cleaned[field.id] = value;
+      }
+      await saveUserApiKeys(authUser.uid, cleaned);
+      userKeysRef.current = cleaned;
+      setUserKeys(cleaned);
+      setKeyDrafts(cleaned);
+      setKeysMessage('Vos clés sont enregistrées.');
+    } catch {
+      setKeysMessage('Enregistrement impossible. Réessayez.');
+    } finally {
+      setKeysSaving(false);
+    }
+  };
+
+  useEffect(() => {
     if (!isAdmin) {
       setAccessRequests([]);
       return;
@@ -772,7 +919,7 @@ export default function App() {
       const requestPromise = (async (): Promise<CachedSentenceAudio> => {
         const response = await fetch('/api/tts', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', ...buildKeyHeaders(userKeysRef.current) },
           body: JSON.stringify({
             text,
             speaker: targetSpeaker,
@@ -965,7 +1112,7 @@ export default function App() {
     try {
       const response = await fetch('/api/coach-audio', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...buildKeyHeaders(userKeysRef.current) },
         body: JSON.stringify({
           expression: cleaned,
           speaker,
@@ -1068,7 +1215,7 @@ export default function App() {
     try {
       const response = await fetch('/api/practice-speaking', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...buildKeyHeaders(userKeysRef.current) },
         body: JSON.stringify(bodyPayload),
       });
 
@@ -1767,6 +1914,7 @@ export default function App() {
                   onClick={() => {
                     setAdminOpen((prev) => !prev);
                     setSettingsOpen(false);
+                    setKeysOpen(false);
                   }}
                   aria-expanded={adminOpen}
                   aria-controls="coach-admin-panel"
@@ -1786,8 +1934,28 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => {
+                  setKeysOpen((prev) => !prev);
+                  setSettingsOpen(false);
+                  setAdminOpen(false);
+                }}
+                aria-expanded={keysOpen}
+                aria-controls="coach-keys-panel"
+                className={`min-h-[42px] px-3 rounded-xl border text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
+                  keysOpen
+                    ? 'border-blue-600 bg-blue-50 text-blue-700'
+                    : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                }`}
+              >
+                <KeyRound className="w-4 h-4 shrink-0" />
+                <span className="hidden sm:inline">Mes clés API</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
                   setSettingsOpen((prev) => !prev);
                   setAdminOpen(false);
+                  setKeysOpen(false);
                 }}
                 aria-expanded={settingsOpen}
                 aria-controls="coach-settings-panel"
@@ -1909,6 +2077,109 @@ export default function App() {
           </section>
         ) : (
           <>
+            {keysOpen && (
+              <section
+                id="coach-keys-panel"
+                aria-label="Mes clés API"
+                className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 space-y-4"
+              >
+                <div className="space-y-1">
+                  <h2 className="text-sm font-semibold text-slate-900 flex items-center gap-1.5">
+                    <KeyRound className="w-4 h-4 text-blue-600 shrink-0" />
+                    <span>Mes clés API personnelles</span>
+                  </h2>
+                  <p className="text-xs text-slate-500 leading-relaxed">
+                    Chaque compte utilise ses propres clés gratuites : vos limites ne sont jamais partagées avec les autres.
+                    Vos clés ne sont visibles que par vous. Ajoutez au minimum Gemini ou Groq.
+                  </p>
+                </div>
+
+                {!keysLoaded ? (
+                  <div className="flex items-center gap-2 text-xs text-slate-500">
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>Chargement de vos clés...</span>
+                  </div>
+                ) : (
+                  <div className="space-y-3">
+                    {API_KEY_FIELDS.map((field) => {
+                      const test = keyTests[field.id];
+                      const value = keyDrafts[field.id] || '';
+                      return (
+                        <div key={field.id} className="space-y-1.5">
+                          <label
+                            htmlFor={`key-${field.id}`}
+                            className="text-xs font-semibold text-slate-800 flex items-center gap-1.5 flex-wrap"
+                          >
+                            <span>{field.label}</span>
+                            {field.required && (
+                              <span className="text-[10px] font-medium text-blue-700 bg-blue-50 px-1.5 py-0.5 rounded">
+                                recommandé
+                              </span>
+                            )}
+                          </label>
+                          <div className="flex items-center gap-2">
+                            <input
+                              id={`key-${field.id}`}
+                              type="password"
+                              autoComplete="off"
+                              spellCheck={false}
+                              value={value}
+                              onChange={(e) => {
+                                setKeyDrafts((prev) => ({ ...prev, [field.id]: e.target.value }));
+                                setKeyTests((prev) => ({ ...prev, [field.id]: undefined }));
+                              }}
+                              placeholder="Collez votre clé ici"
+                              className="flex-1 min-w-0 min-h-[42px] px-3 rounded-xl border border-slate-200 bg-white text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                            />
+                            <button
+                              type="button"
+                              disabled={!value.trim() || test?.busy}
+                              onClick={() => void handleTestKey(field.id)}
+                              className="min-h-[42px] px-3 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-semibold text-slate-700 disabled:opacity-50 shrink-0"
+                            >
+                              {test?.busy ? <Loader2 className="w-4 h-4 animate-spin" /> : 'Tester'}
+                            </button>
+                          </div>
+                          {test?.message && (
+                            <p className={`text-xs ${test.ok ? 'text-emerald-700' : 'text-red-600'}`}>
+                              {test.ok ? '✅' : '❌'} {test.message}
+                            </p>
+                          )}
+                          <p className="text-[11px] text-slate-500 leading-relaxed">
+                            {field.hint} Clé gratuite :{' '}
+                            <a
+                              href={field.url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="text-blue-700 underline"
+                            >
+                              {field.urlLabel}
+                            </a>
+                          </p>
+                        </div>
+                      );
+                    })}
+
+                    {keysMessage && (
+                      <p className="text-xs font-medium text-slate-700 bg-slate-50 border border-slate-200 rounded-xl px-3 py-2">
+                        {keysMessage}
+                      </p>
+                    )}
+
+                    <button
+                      type="button"
+                      disabled={keysSaving}
+                      onClick={() => void handleSaveKeys()}
+                      className="w-full min-h-[44px] px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold flex items-center justify-center gap-2 disabled:opacity-50"
+                    >
+                      {keysSaving ? <Loader2 className="w-4 h-4 animate-spin" /> : <Check className="w-4 h-4" />}
+                      <span>Enregistrer mes clés</span>
+                    </button>
+                  </div>
+                )}
+              </section>
+            )}
+
             {isAdmin && adminOpen && (
               <section
                 id="coach-admin-panel"
