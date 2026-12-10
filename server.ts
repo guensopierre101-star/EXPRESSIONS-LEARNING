@@ -35,8 +35,8 @@ const PORT = Number(process.env.PORT) || 3000;
 const GROQ_API_BASE = 'https://api.groq.com/openai/v1';
 const NVIDIA_API_BASE = 'https://integrate.api.nvidia.com/v1';
 const NVIDIA_NIM_MODELS = ['deepseek-ai/deepseek-v3.2', 'meta/llama-3.1-8b-instruct'] as const;
-const GEMINI_LITE_MODEL = 'gemini-2.5-flash-lite';
-const GEMINI_AUDIO_MODEL = 'gemini-2.5-flash';
+const GEMINI_LITE_MODEL = 'gemini-3.5-flash-lite';
+const GEMINI_AUDIO_MODEL = 'gemini-3.5-flash-lite';
 
 type CoachVoiceEngine = 'deepgram-aura-2' | 'gemini-audio' | 'edge-neural';
 
@@ -682,7 +682,7 @@ async function generateOralCoachScript(
       return await generateOralCoachScriptWithGemini(expression);
     } catch (geminiErr) {
       const geminiMsg = geminiErr instanceof Error ? geminiErr.message : String(geminiErr);
-      errors.push(`gemini-2.5-flash-lite: ${geminiMsg}`);
+      errors.push(`gemini-3.5-flash-lite: ${geminiMsg}`);
     }
   }
 
@@ -1174,7 +1174,7 @@ async function generateSpeakingCorrectionScript(
       return await generateSpeakingCorrectionScriptWithGemini(expression, spokenText);
     } catch (geminiErr) {
       const geminiMsg = geminiErr instanceof Error ? geminiErr.message : String(geminiErr);
-      errors.push(`gemini-2.5-flash-lite: ${geminiMsg}`);
+      errors.push(`gemini-3.5-flash-lite: ${geminiMsg}`);
     }
   }
 
