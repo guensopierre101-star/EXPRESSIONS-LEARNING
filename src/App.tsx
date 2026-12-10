@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
 import {
+  ArrowLeft,
   Check,
   ChevronDown,
   ChevronUp,
@@ -2352,6 +2353,15 @@ export default function App() {
                 aria-label="Paramètres de la voix"
                 className="bg-white border border-slate-200 rounded-2xl p-5 space-y-4"
               >
+                <button
+                  type="button"
+                  onClick={() => setSettingsOpen(false)}
+                  className="min-h-[40px] -ml-1 px-2.5 rounded-lg flex items-center gap-1.5 text-sm font-semibold text-blue-700 hover:bg-blue-50 transition-colors"
+                >
+                  <ArrowLeft className="w-4 h-4 shrink-0" />
+                  <span>Retour</span>
+                </button>
+
                 <div className="flex items-center justify-between gap-2">
                   <h2 className="text-sm font-semibold text-slate-900">
                     Voix du coach (Deepgram Aura-2)
@@ -2595,6 +2605,7 @@ export default function App() {
         )}
 
         {/* BLOC 1 : Saisie et pratique orale avec correction audio */}
+        {!settingsOpen && (
         <section
           aria-label="Pratiquer à l'oral"
           className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 space-y-3"
@@ -2704,6 +2715,7 @@ export default function App() {
             </div>
           )}
         </section>
+        )}
 
         {/* BLOC 2 : Lecteur audio du coach (explication ou correction vocale) */}
         {sentences.length > 0 && (
