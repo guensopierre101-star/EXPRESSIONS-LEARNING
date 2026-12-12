@@ -282,22 +282,22 @@ export async function synthesizeWithKokoroTts(options: {
     return downloadAudioFromUrl(url, dlCapMs);
   };
 
-  const tryLocalQ4 = async (): Promise<{ buffer: Buffer; mimeType: string }> => {
+  const tryLocalQ8 = async (): Promise<{ buffer: Buffer; mimeType: string }> => {
     const remaining = deadlineMs - Date.now();
     if (remaining < 2200) {
-      throw new Error('Budget de temps local Kokoro épuisé.');
+      throw new Error('Budget de temps local Kokoro q8 épuisé.');
     }
-    const localCapMs = Math.min(remaining, 18000);
+    const localCapMs = Math.min(remaining, 22000);
     const localBuf = await synthesizeLocalKokoro(cleanText, voice, speed, localCapMs);
     return { buffer: localBuf, mimeType: 'audio/wav' };
   };
 
   const supportsRemoteVoiceSpace = voice !== 'am_onyx';
   const workers = !supportsRemoteVoiceSpace
-    ? [tryLocalQ4]
-    : preferLocalFirst
-      ? [tryLocalQ4, tryRemoteVoiceSpace]
-      : [tryRemoteVoiceSpace, tryLocalQ4];
+    ? [tryLocalQ8]
+    : preferLocalFirst || localInFlightCount === 0
+      ? [tryLocalQ8, tryRemoteVoiceSpace]
+      : [tryRemoteVoiceSpace, tryLocalQ8];
 
   for (const worker of workers) {
     if (buffer) break;
@@ -334,12 +334,8 @@ export async function synthesizeWithKokoroTts(options: {
 }
 
 setTimeout(() => {
-  void getSpaceClient(KOKORO_CPU_VOICE_SPACE).catch(() => {
-    // Ignore background pre-warm error; lazy connect retries on demand
-  });
-
-  // Pre-warm local Kokoro q4 worker ONNX weights in background so am_onyx/fallback stays fast
-  void synthesizeLocalKokoro('Hi.', 'am_onyx', 0.94, 25000).catch(() => {
+  // Pre-warm local Kokoro q8 (~84 MiB) ONNX weights once in background so voices stay fast
+  void synthesizeLocalKokoro('Hi.', 'am_onyx', 0.94, 30000).catch(() => {
     // Ignore background local warmup failure
   });
 }, 250);

@@ -6,7 +6,11 @@ export type RequestApiKeys = Partial<Record<ApiKeyService, string>>;
 
 /** Moteur « Cerveau » (texte) et « Voix » choisis par l'utilisateur. 'auto' = ordre de secours automatique. */
 export type BrainEngine = 'auto' | 'groq' | 'gemini' | 'nvidia';
-export type VoiceEngineChoice = 'auto' | 'deepgram-aura-2' | 'gemini-audio' | 'edge-neural';
+export type VoiceEngineChoice =
+  | 'auto'
+  | 'kokoro'
+  | 'edge-neural'
+  | 'deepgram-aura-2';
 
 interface RequestContext {
   keys: RequestApiKeys;
@@ -17,9 +21,9 @@ interface RequestContext {
 const BRAIN_VALUES: readonly BrainEngine[] = ['auto', 'groq', 'gemini', 'nvidia'];
 const VOICE_VALUES: readonly VoiceEngineChoice[] = [
   'auto',
-  'deepgram-aura-2',
-  'gemini-audio',
+  'kokoro',
   'edge-neural',
+  'deepgram-aura-2',
 ];
 
 export const API_KEY_SERVICES: readonly ApiKeyService[] = [

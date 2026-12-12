@@ -8,7 +8,7 @@ let ttsPromise = null;
 function getTts() {
   if (!ttsPromise) {
     ttsPromise = KokoroTTS.from_pretrained(KOKORO_MODEL_ID, {
-      dtype: 'q4',
+      dtype: 'q8',
       device: 'cpu',
     }).catch((err) => {
       ttsPromise = null;

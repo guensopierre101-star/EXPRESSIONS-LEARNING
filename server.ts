@@ -17,6 +17,7 @@ import {
   synthesizeWithDeepgramAura2,
 } from './deepgramTts.ts';
 import type { DeepgramCoachSpeaker } from './deepgramTts.ts';
+import { synthesizeWithKokoroTts } from './kokoroTts.ts';
 import {
   ALLOW_SERVER_KEYS,
   brainAllows,
@@ -36,9 +37,8 @@ const GROQ_API_BASE = 'https://api.groq.com/openai/v1';
 const NVIDIA_API_BASE = 'https://integrate.api.nvidia.com/v1';
 const NVIDIA_NIM_MODELS = ['deepseek-ai/deepseek-v3.2', 'meta/llama-3.1-8b-instruct'] as const;
 const GEMINI_LITE_MODEL = 'gemini-3.5-flash-lite';
-const GEMINI_AUDIO_MODEL = 'gemini-3.8-flash-lite-tts';
 
-type CoachVoiceEngine = 'deepgram-aura-2' | 'gemini-audio' | 'edge-neural';
+type CoachVoiceEngine = 'kokoro' | 'edge-neural' | 'deepgram-aura-2';
 
 interface CoachSentenceItem {
   text: string;
@@ -125,7 +125,7 @@ function getNvidiaApiKey(): string | null {
   return null;
 }
 
-type GeminiClients = { ai: GoogleGenAI; ttsAi: GoogleGenAI };
+type GeminiClients = { ai: GoogleGenAI };
 const MAX_GEMINI_CLIENTS = 40;
 const geminiClientsByKey = new Map<string, GeminiClients>();
 
@@ -140,18 +140,11 @@ function getGeminiClients(): GeminiClients | null {
       headers: { 'User-Agent': 'aistudio-build' },
     },
   });
-  const ttsAi = new GoogleGenAI({
-    apiKey,
-    httpOptions: {
-      apiVersion: 'v1beta',
-      headers: { 'User-Agent': 'aistudio-build' },
-    },
-  });
   if (geminiClientsByKey.size >= MAX_GEMINI_CLIENTS) {
     const oldest = geminiClientsByKey.keys().next().value;
     if (oldest !== undefined) geminiClientsByKey.delete(oldest);
   }
-  const clients = { ai, ttsAi };
+  const clients = { ai };
   geminiClientsByKey.set(apiKey, clients);
   return clients;
 }
@@ -171,7 +164,9 @@ function manualBrainHint(): string | null {
 
 function getVoiceOrder(): CoachVoiceEngine[] {
   const pref = getPreferredVoice();
-  return pref === 'auto' ? ['deepgram-aura-2', 'gemini-audio', 'edge-neural'] : [pref];
+  return pref === 'auto'
+    ? ['kokoro', 'edge-neural', 'deepgram-aura-2']
+    : [pref];
 }
 
 function isRateLimitError(err: unknown): boolean {
@@ -222,113 +217,6 @@ function mapSpeakerToEdgeFallbackVoice(speaker: DeepgramCoachSpeaker): EdgeVoice
     return 'en-US-AvaMultilingualNeural';
   }
   return 'en-US-AndrewMultilingualNeural';
-}
-
-function mapSpeakerToGeminiVoice(speaker: DeepgramCoachSpeaker): 'Kore' | 'Puck' {
-  if (speaker === 'aura-2-andromeda-en') {
-    return 'Kore';
-  }
-  return 'Puck';
-}
-
-function wrapPcmAsWavIfNeeded(
-  audioBuffer: Buffer,
-  rawMimeType: string
-): { buffer: Buffer; mimeType: string } {
-  const lower = (rawMimeType || '').toLowerCase();
-  if (
-    audioBuffer.length >= 12 &&
-    audioBuffer.subarray(0, 4).toString('ascii') === 'RIFF' &&
-    audioBuffer.subarray(8, 12).toString('ascii') === 'WAVE'
-  ) {
-    return { buffer: audioBuffer, mimeType: 'audio/wav' };
-  }
-  if (lower.startsWith('audio/mpeg') || lower.startsWith('audio/mp3')) {
-    return { buffer: audioBuffer, mimeType: 'audio/mpeg' };
-  }
-  if (lower.startsWith('audio/ogg')) {
-    return { buffer: audioBuffer, mimeType: 'audio/ogg' };
-  }
-
-  const rateMatch = lower.match(/rate=(\d+)/);
-  const sampleRate = rateMatch ? Math.max(8000, Math.min(48000, Number(rateMatch[1]))) : 24000;
-  const numChannels = 1;
-  const bitsPerSample = 16;
-  const byteRate = sampleRate * numChannels * (bitsPerSample / 8);
-  const blockAlign = numChannels * (bitsPerSample / 8);
-  const dataSize = audioBuffer.length;
-
-  const header = Buffer.alloc(44);
-  header.write('RIFF', 0, 'ascii');
-  header.writeUInt32LE(36 + dataSize, 4);
-  header.write('WAVE', 8, 'ascii');
-  header.write('fmt ', 12, 'ascii');
-  header.writeUInt32LE(16, 16);
-  header.writeUInt16LE(1, 20);
-  header.writeUInt16LE(numChannels, 22);
-  header.writeUInt32LE(sampleRate, 24);
-  header.writeUInt32LE(byteRate, 28);
-  header.writeUInt16LE(blockAlign, 32);
-  header.writeUInt16LE(bitsPerSample, 34);
-  header.write('data', 36, 'ascii');
-  header.writeUInt32LE(dataSize, 40);
-
-  return {
-    buffer: Buffer.concat([header, audioBuffer]),
-    mimeType: 'audio/wav',
-  };
-}
-
-async function synthesizeWithGeminiAudio(
-  text: string,
-  speaker: DeepgramCoachSpeaker
-): Promise<{ audioBase64: string; mimeType: string; voiceModel: string }> {
-  const clients = getGeminiClients();
-  if (!clients) {
-    throw new Error('Votre clé Gemini n’est pas configurée (menu « Mes clés API »).');
-  }
-
-  const cleanText = stripBracketedTags(text).slice(0, 1900);
-  if (!cleanText) {
-    throw new Error('Texte vocal vide pour Gemini Audio.');
-  }
-
-  const voiceName = mapSpeakerToGeminiVoice(speaker);
-  const response = await clients.ttsAi.models.generateContent({
-    model: GEMINI_AUDIO_MODEL,
-    contents: `Read the following English text aloud naturally, clearly, and calmly, word for word, without adding, skipping, or changing any words:\n\n${cleanText}`,
-    config: {
-      responseModalities: ['AUDIO'],
-      speechConfig: {
-        voiceConfig: {
-          prebuiltVoiceConfig: {
-            voiceName,
-          },
-        },
-      },
-    },
-  });
-
-  const parts = response.candidates?.[0]?.content?.parts ?? [];
-  const audioPart = parts.find(
-    (part) => part.inlineData?.data && part.inlineData.data.length > 0
-  );
-  const inlineData = audioPart?.inlineData;
-  if (!inlineData?.data) {
-    throw new Error('Aucun flux audio retourné par Gemini.');
-  }
-
-  const rawBuffer = Buffer.from(inlineData.data, 'base64');
-  if (rawBuffer.length < 128) {
-    throw new Error('Flux audio Gemini vide ou invalide.');
-  }
-
-  const wrapped = wrapPcmAsWavIfNeeded(rawBuffer, inlineData.mimeType || 'audio/L16;rate=24000');
-  return {
-    audioBase64: `data:${wrapped.mimeType};base64,${wrapped.buffer.toString('base64')}`,
-    mimeType: wrapped.mimeType,
-    voiceModel: `${GEMINI_AUDIO_MODEL}:${voiceName}`,
-  };
 }
 
 const ORAL_COACH_SYSTEM_PROMPT = `You are a very patient, friendly, and professional English Expression and vocabulary Coach.
@@ -595,7 +483,22 @@ async function generateOralCoachScript(
   const errors: string[] = [];
   const userPrompt = `Item to explain: ${expression}\nIf this spelling is ALREADY valid English, start directly with "Vocabulary Word: ..." or "Expression: ..." (do NOT say "I think you meant..."). Only if there is an actual misspelling, say one short sentence fixing it and immediately teach the corrected word or expression itself. Match "Use this word when..." or "Use this expression when..." in "When to Use It".`;
 
+  if (brainAllows('gemini') && getGeminiClients()) {
+    try {
+      return await generateOralCoachScriptWithGemini(expression);
+    } catch (geminiErr) {
+      const geminiMsg = geminiErr instanceof Error ? geminiErr.message : String(geminiErr);
+      errors.push(`${GEMINI_LITE_MODEL}: ${geminiMsg}`);
+    }
+  }
+
   if (groqApiKey && brainAllows('groq')) {
+    if (errors.length > 0) {
+      console.warn(
+        '[LLM] Gemini indisponible/saturé, bascule vers Groq:',
+        errors.join(' | ')
+      );
+    }
     const modelsToTry = await getAvailableGroqChatModels(groqApiKey);
 
     for (const model of modelsToTry.slice(0, 4)) {
@@ -663,26 +566,11 @@ async function generateOralCoachScript(
     }
   }
 
-  if (brainAllows('gemini') && getGeminiClients()) {
-    try {
-      if (errors.length > 0) {
-        console.warn(
-          '[LLM] Groq indisponible/saturé, bascule vers Gemini flash-lite:',
-          errors.join(' | ')
-        );
-      }
-      return await generateOralCoachScriptWithGemini(expression);
-    } catch (geminiErr) {
-      const geminiMsg = geminiErr instanceof Error ? geminiErr.message : String(geminiErr);
-      errors.push(`gemini-3.8-flash-lite-tts: ${geminiMsg}`);
-    }
-  }
-
   const nvidiaApiKey = getNvidiaApiKey();
   if (nvidiaApiKey && brainAllows('nvidia')) {
     try {
       console.warn(
-        '[LLM] Groq et Gemini indisponibles/saturés, bascule vers NVIDIA NIM:',
+        '[LLM] Gemini et Groq indisponibles/saturés, bascule vers NVIDIA NIM:',
         errors.join(' | ')
       );
       return await generateCoachTextWithNvidiaNim(
@@ -1022,9 +910,9 @@ async function transcribeLearnerSpeech(
   targetExpression: string
 ): Promise<string> {
   // Groq Whisper et Gemini savent transcrire ; NVIDIA NIM ne transcrit pas.
-  // Si l'utilisateur a choisi Gemini comme cerveau, on essaie Gemini d'abord.
+  // Par défaut (auto / Gemini cerveau 1), on essaie Gemini d'abord, puis Groq Whisper en secours.
   const order: Array<'groq' | 'gemini'> =
-    getPreferredBrain() === 'gemini' ? ['gemini', 'groq'] : ['groq', 'gemini'];
+    getPreferredBrain() === 'groq' ? ['groq', 'gemini'] : ['gemini', 'groq'];
   let lastError: Error | null = null;
   let rateLimited = false;
 
@@ -1090,7 +978,22 @@ async function generateSpeakingCorrectionScript(
   const errors: string[] = [];
   const userPrompt = `Target word or expression: ${expression}\nWhat the learner said: "${spokenText}"\nAnalyze the learner's exact words thoroughly. Do NOT be vague: quote what they said, clearly explain whether their meaning and grammar work or need fixing (and why), give a natural improved version of their exact idea, plus one more everyday example and a clear takeaway.`;
 
+  if (brainAllows('gemini') && getGeminiClients()) {
+    try {
+      return await generateSpeakingCorrectionScriptWithGemini(expression, spokenText);
+    } catch (geminiErr) {
+      const geminiMsg = geminiErr instanceof Error ? geminiErr.message : String(geminiErr);
+      errors.push(`${GEMINI_LITE_MODEL}: ${geminiMsg}`);
+    }
+  }
+
   if (groqApiKey && brainAllows('groq')) {
+    if (errors.length > 0) {
+      console.warn(
+        '[LLM] Correction Gemini indisponible/saturée, bascule vers Groq:',
+        errors.join(' | ')
+      );
+    }
     const modelsToTry = await getAvailableGroqChatModels(groqApiKey);
 
     for (const model of modelsToTry.slice(0, 4)) {
@@ -1155,26 +1058,11 @@ async function generateSpeakingCorrectionScript(
     }
   }
 
-  if (brainAllows('gemini') && getGeminiClients()) {
-    try {
-      if (errors.length > 0) {
-        console.warn(
-          '[LLM] Correction Groq indisponible/saturée, bascule vers Gemini flash-lite:',
-          errors.join(' | ')
-        );
-      }
-      return await generateSpeakingCorrectionScriptWithGemini(expression, spokenText);
-    } catch (geminiErr) {
-      const geminiMsg = geminiErr instanceof Error ? geminiErr.message : String(geminiErr);
-      errors.push(`gemini-3.5-flash-lite: ${geminiMsg}`);
-    }
-  }
-
   const nvidiaApiKey = getNvidiaApiKey();
   if (nvidiaApiKey && brainAllows('nvidia')) {
     try {
       console.warn(
-        '[LLM] Correction Groq et Gemini indisponibles/saturés, bascule vers NVIDIA NIM:',
+        '[LLM] Correction Gemini et Groq indisponibles/saturées, bascule vers NVIDIA NIM:',
         errors.join(' | ')
       );
       return await generateCoachTextWithNvidiaNim(
@@ -1422,7 +1310,34 @@ async function startServer() {
       for (const engine of getVoiceOrder()) {
         try {
           let result: CachedCoachPayload;
-          if (engine === 'deepgram-aura-2') {
+          if (engine === 'kokoro') {
+            const kokoro = await synthesizeWithKokoroTts({
+              text: script,
+              speaker,
+              speed: 0.92,
+              timeoutMs: 18000,
+            });
+            result = {
+              engine,
+              speaker,
+              voiceModel: `kokoro:${kokoro.voice}`,
+              fullAudioBase64: kokoro.audioBase64,
+              fullMimeType: kokoro.mimeType,
+              sentences: sentenceTexts.map((text) => ({ text })),
+            };
+          } else if (engine === 'edge-neural') {
+            const edgeVoice = mapSpeakerToEdgeFallbackVoice(speaker);
+            const edgeSentences = await synthesizeEdgeCoachLesson(script, edgeVoice, '+0%');
+            if (edgeSentences.length === 0) {
+              throw new Error('Aucun flux audio retourné par le moteur vocal Edge.');
+            }
+            result = {
+              engine,
+              speaker,
+              voiceModel: edgeVoice,
+              sentences: edgeSentences,
+            };
+          } else {
             const dg = await synthesizeWithDeepgramAura2({
               text: script,
               speaker,
@@ -1435,28 +1350,6 @@ async function startServer() {
               fullAudioBase64: dg.audioBase64,
               fullMimeType: dg.mimeType,
               sentences: sentenceTexts.map((text) => ({ text })),
-            };
-          } else if (engine === 'gemini-audio') {
-            const geminiAudio = await synthesizeWithGeminiAudio(script, speaker);
-            result = {
-              engine,
-              speaker,
-              voiceModel: geminiAudio.voiceModel,
-              fullAudioBase64: geminiAudio.audioBase64,
-              fullMimeType: geminiAudio.mimeType,
-              sentences: sentenceTexts.map((text) => ({ text })),
-            };
-          } else {
-            const edgeVoice = mapSpeakerToEdgeFallbackVoice(speaker);
-            const edgeSentences = await synthesizeEdgeCoachLesson(script, edgeVoice, '+0%');
-            if (edgeSentences.length === 0) {
-              throw new Error('Aucun flux audio retourné par le moteur vocal Edge.');
-            }
-            result = {
-              engine,
-              speaker,
-              voiceModel: edgeVoice,
-              sentences: edgeSentences,
             };
           }
           storeInCoachCache(cacheKey, result);
@@ -1506,37 +1399,42 @@ async function startServer() {
           let lastVoiceErr: unknown = null;
           for (const engine of getVoiceOrder()) {
             try {
-              if (engine === 'deepgram-aura-2') {
-                const dg = await synthesizeWithDeepgramAura2({
+              if (engine === 'kokoro') {
+                const kokoro = await synthesizeWithKokoroTts({
                   text: cleaned,
                   speaker,
-                  timeoutMs: 20000,
+                  speed: 0.94,
+                  timeoutMs: 12000,
                 });
                 return {
-                  audioBase64: dg.audioBase64,
-                  mimeType: dg.mimeType,
+                  audioBase64: kokoro.audioBase64,
+                  mimeType: kokoro.mimeType,
                   speaker,
-                  voiceModel: dg.model,
+                  voiceModel: `kokoro:${kokoro.voice}`,
                   engine,
                 };
               }
-              if (engine === 'gemini-audio') {
-                const geminiAudio = await synthesizeWithGeminiAudio(cleaned, speaker);
+              if (engine === 'edge-neural') {
+                const edgeVoice = mapSpeakerToEdgeFallbackVoice(speaker);
+                const { audioBase64, mimeType } = await synthesizeEdgeSpeech(cleaned, edgeVoice, '+0%');
                 return {
-                  audioBase64: geminiAudio.audioBase64,
-                  mimeType: geminiAudio.mimeType,
+                  audioBase64,
+                  mimeType,
                   speaker,
-                  voiceModel: geminiAudio.voiceModel,
+                  voiceModel: edgeVoice,
                   engine,
                 };
               }
-              const edgeVoice = mapSpeakerToEdgeFallbackVoice(speaker);
-              const { audioBase64, mimeType } = await synthesizeEdgeSpeech(cleaned, edgeVoice, '+0%');
-              return {
-                audioBase64,
-                mimeType,
+              const dg = await synthesizeWithDeepgramAura2({
+                text: cleaned,
                 speaker,
-                voiceModel: edgeVoice,
+                timeoutMs: 20000,
+              });
+              return {
+                audioBase64: dg.audioBase64,
+                mimeType: dg.mimeType,
+                speaker,
+                voiceModel: dg.model,
                 engine,
               };
             } catch (voiceErr) {

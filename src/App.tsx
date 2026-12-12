@@ -56,8 +56,33 @@ type CoachSpeakerId =
   | 'aura-2-andromeda-en'
   | 'aura-2-arcas-en'
   | 'aura-2-asteria-en';
-type VoiceEngine = 'deepgram-aura-2' | 'gemini-audio' | 'edge-neural';
-type SpeedOption = 0.75 | 0.9 | 1;
+type VoiceEngine = 'kokoro' | 'edge-neural' | 'deepgram-aura-2';
+
+const MIN_PLAYBACK_RATE = 0.5;
+const MAX_PLAYBACK_RATE = 2;
+const PLAYBACK_RATE_STEP = 0.01;
+const PLAYBACK_RATE_STORAGE_KEY = 'expression_coach_playback_rate';
+
+function clampPlaybackRate(rate: number): number {
+  if (!Number.isFinite(rate)) return 1;
+  const stepped = Math.round(rate * 100) / 100;
+  return Math.max(MIN_PLAYBACK_RATE, Math.min(MAX_PLAYBACK_RATE, Number(stepped.toFixed(2))));
+}
+
+function formatPlaybackRate(rate: number): string {
+  const clean = clampPlaybackRate(rate);
+  return Number.isInteger(clean) ? `${clean}x` : `${Number(clean.toFixed(2))}x`;
+}
+
+function readSavedPlaybackRate(): number {
+  try {
+    const raw = window.localStorage.getItem(PLAYBACK_RATE_STORAGE_KEY);
+    if (!raw) return 1;
+    return clampPlaybackRate(Number(raw));
+  } catch {
+    return 1;
+  }
+}
 
 interface CoachSentence {
   text: string;
@@ -125,8 +150,8 @@ function getSpeechRecognitionConstructor(): SpeechRecognitionCtor | null {
 }
 
 function formatVoiceEngineLabel(engine: VoiceEngine): string {
+  if (engine === 'kokoro') return 'Kokoro';
   if (engine === 'deepgram-aura-2') return 'Aura-2';
-  if (engine === 'gemini-audio') return 'Gemini';
   return 'Edge';
 }
 
@@ -180,11 +205,7 @@ const SPEAKER_OPTIONS: Array<{
   },
 ];
 
-const SPEED_OPTIONS: Array<{ rate: SpeedOption; label: string }> = [
-  { rate: 0.75, label: '0.75x Lent' },
-  { rate: 0.9, label: '0.9x Doux' },
-  { rate: 1, label: '1.0x Naturel' },
-];
+const SPEED_MARKS: readonly number[] = [0.5, 1, 1.5, 2];
 
 function readSavedSpeaker(): CoachSpeakerId {
   try {
@@ -435,7 +456,7 @@ const API_KEY_FIELDS: {
   {
     id: 'gemini',
     label: 'Gemini',
-    hint: 'Correction, transcription de secours, voix de secours.',
+    hint: 'Cerveau principal et transcription.',
     url: 'https://aistudio.google.com/apikey',
     urlLabel: 'aistudio.google.com/apikey',
     required: true,
@@ -443,7 +464,7 @@ const API_KEY_FIELDS: {
   {
     id: 'groq',
     label: 'Groq',
-    hint: 'Coach principal et transcription de votre voix.',
+    hint: 'Cerveau de secours rapide et transcription.',
     url: 'https://console.groq.com/keys',
     urlLabel: 'console.groq.com/keys',
     required: false,
@@ -451,7 +472,7 @@ const API_KEY_FIELDS: {
   {
     id: 'deepgram',
     label: 'Deepgram',
-    hint: 'Voix Aura-2 du coach (sinon voix de secours).',
+    hint: 'Voix Aura-2 en 3e secours (après Kokoro et Edge).',
     url: 'https://console.deepgram.com',
     urlLabel: 'console.deepgram.com',
     required: false,
@@ -459,15 +480,15 @@ const API_KEY_FIELDS: {
   {
     id: 'nvidia',
     label: 'NVIDIA NIM',
-    hint: 'Dernier secours si Groq et Gemini sont saturés.',
+    hint: 'Dernier secours si Gemini et Groq sont saturés.',
     url: 'https://build.nvidia.com',
     urlLabel: 'build.nvidia.com',
     required: false,
   },
 ];
 
-type BrainChoice = 'groq' | 'gemini' | 'nvidia';
-type VoiceChoice = 'deepgram-aura-2' | 'gemini-audio' | 'edge-neural';
+type BrainChoice = 'gemini' | 'groq' | 'nvidia';
+type VoiceChoice = 'kokoro' | 'edge-neural' | 'deepgram-aura-2';
 
 interface EnginePrefs {
   auto: boolean;
@@ -476,18 +497,18 @@ interface EnginePrefs {
 }
 
 const ENGINE_PREFS_STORAGE_KEY = 'expression_coach_engines';
-const DEFAULT_ENGINE_PREFS: EnginePrefs = { auto: true, brain: 'groq', voice: 'deepgram-aura-2' };
+const DEFAULT_ENGINE_PREFS: EnginePrefs = { auto: true, brain: 'gemini', voice: 'kokoro' };
 
 const BRAIN_OPTIONS: { id: BrainChoice; name: string; hint: string; key: ApiKeyService }[] = [
-  { id: 'groq', name: 'Groq', hint: 'Très rapide', key: 'groq' },
-  { id: 'gemini', name: 'Gemini', hint: 'Très précis', key: 'gemini' },
+  { id: 'gemini', name: 'Gemini', hint: 'Principal · Précis', key: 'gemini' },
+  { id: 'groq', name: 'Groq', hint: 'Secours rapide', key: 'groq' },
   { id: 'nvidia', name: 'NVIDIA NIM', hint: 'Modèles ouverts', key: 'nvidia' },
 ];
 
 const VOICE_OPTIONS: { id: VoiceChoice; name: string; hint: string; key: ApiKeyService | null }[] = [
-  { id: 'deepgram-aura-2', name: 'Deepgram Aura-2', hint: 'Voix naturelle', key: 'deepgram' },
-  { id: 'gemini-audio', name: 'Gemini Audio', hint: 'Voix Gemini', key: 'gemini' },
-  { id: 'edge-neural', name: 'Edge Neural', hint: 'Gratuit, sans clé', key: null },
+  { id: 'kokoro', name: 'Kokoro', hint: 'Principal · Gratuit', key: null },
+  { id: 'edge-neural', name: 'Edge Neural', hint: 'Secours gratuit', key: null },
+  { id: 'deepgram-aura-2', name: 'Deepgram Aura-2', hint: '3e secours naturel', key: 'deepgram' },
 ];
 
 function readEnginePrefs(): EnginePrefs {
@@ -545,14 +566,14 @@ export default function App() {
   const [loadedSessionType, setLoadedSessionType] = useState<'coach' | 'correction'>('coach');
   const [loadedStudentTranscript, setLoadedStudentTranscript] = useState<string | null>(null);
   const [loadedSpeaker, setLoadedSpeaker] = useState<CoachSpeakerId>(DEFAULT_SPEAKER);
-  const [loadedEngine, setLoadedEngine] = useState<VoiceEngine>('deepgram-aura-2');
+  const [loadedEngine, setLoadedEngine] = useState<VoiceEngine>('kokoro');
   const [fullAudioBase64, setFullAudioBase64] = useState<string | null>(null);
   const [sentences, setSentences] = useState<CoachSentence[]>([]);
   const [activeIndex, setActiveIndex] = useState<number | null>(null);
   const [playMode, setPlayMode] = useState<'full' | 'sequence' | 'single'>('full');
   const [heardIndices, setHeardIndices] = useState<Set<number>>(() => new Set());
   const [isPlaying, setIsPlaying] = useState(false);
-  const [playbackRate, setPlaybackRate] = useState<SpeedOption>(1);
+  const [playbackRate, setPlaybackRate] = useState<number>(() => readSavedPlaybackRate());
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
 
@@ -606,7 +627,7 @@ export default function App() {
   const inFlightSentenceRef = useRef<Map<string, Promise<CachedSentenceAudio>>>(new Map());
   const sentencesRef = useRef<CoachSentence[]>([]);
   const activeIndexRef = useRef<number | null>(null);
-  const playbackRateRef = useRef<SpeedOption>(1);
+  const playbackRateRef = useRef<number>(playbackRate);
   const playModeRef = useRef<'full' | 'sequence' | 'single'>('full');
   const prefetchSessionRef = useRef<number>(0);
   const sequenceAdvanceTokenRef = useRef<number>(0);
@@ -633,6 +654,11 @@ export default function App() {
     playbackRateRef.current = playbackRate;
     if (audioRef.current) {
       audioRef.current.playbackRate = playbackRate;
+    }
+    try {
+      window.localStorage.setItem(PLAYBACK_RATE_STORAGE_KEY, String(playbackRate));
+    } catch {
+      // Ignore storage write errors
     }
   }, [playbackRate]);
 
@@ -781,7 +807,8 @@ export default function App() {
     } catch {
       // Ignore storage access errors
     }
-    // Le moteur change : les audios mis en cache par l'ancien moteur ne doivent plus être réutilisés.
+    // Le moteur change : les leçons et audios mis en cache par l'ancien moteur ne doivent plus être réutilisés.
+    lessonCacheRef.current.clear();
     sentenceCacheRef.current.clear();
     inFlightSentenceRef.current.clear();
   };
@@ -1008,9 +1035,9 @@ export default function App() {
         const resolvedEngine: VoiceEngine =
           payload.engine === 'edge-neural'
             ? 'edge-neural'
-            : payload.engine === 'gemini-audio'
-              ? 'gemini-audio'
-              : 'deepgram-aura-2';
+            : payload.engine === 'deepgram-aura-2'
+              ? 'deepgram-aura-2'
+              : 'kokoro';
         const result: CachedSentenceAudio = {
           audioBase64: payload.audioBase64,
           mimeType: payload.mimeType,
@@ -2376,9 +2403,9 @@ export default function App() {
 
                 <div className="flex items-center justify-between gap-2">
                   <h2 className="text-sm font-semibold text-slate-900">
-                    Voix du coach (Deepgram Aura-2)
+                    Voix du coach
                   </h2>
-                  <span className="text-xs text-slate-500">Aura-2 · Gemini · Edge</span>
+                  <span className="text-xs text-slate-500">Kokoro · Edge · Aura-2</span>
                 </div>
 
             <div className="space-y-2">
@@ -2414,7 +2441,7 @@ export default function App() {
                   </h3>
                   <p className="text-[11px] text-slate-500 leading-relaxed">
                     {enginePrefs.auto
-                      ? 'Automatique : l’app choisit et bascule seule en cas de panne.'
+                      ? 'Automatique : Gemini → Groq pour le cerveau ; Kokoro → Edge → Deepgram pour la voix.'
                       : 'Manuel : seuls les moteurs choisis ci-dessous sont utilisés.'}
                   </p>
                 </div>
@@ -2505,28 +2532,78 @@ export default function App() {
             </div>
 
             <div className="space-y-2 border-t border-slate-100 pt-4">
-              <span className="block text-xs font-medium text-slate-700">
-                Vitesse de lecture
-              </span>
-              <div
-                role="group"
-                aria-label="Vitesse de lecture"
-                className="grid grid-cols-3 gap-1 p-1 bg-slate-100 rounded-xl"
-              >
-                {SPEED_OPTIONS.map((opt) => (
+              <div className="flex items-center justify-between gap-2">
+                <label
+                  htmlFor="playback-speed-slider"
+                  className="text-xs font-medium text-slate-700"
+                >
+                  Vitesse de lecture
+                </label>
+                <div className="flex items-center gap-1.5">
                   <button
-                    key={opt.rate}
                     type="button"
-                    onClick={() => setPlaybackRate(opt.rate)}
-                    className={`min-h-[42px] px-2.5 rounded-lg text-xs font-mono tabular-nums font-medium transition-colors whitespace-nowrap ${
-                      playbackRate === opt.rate
-                        ? 'bg-white text-slate-900 shadow-xs'
-                        : 'text-slate-600 hover:text-slate-900'
-                    }`}
+                    aria-label="Ralentir de 0.01x"
+                    disabled={playbackRate <= MIN_PLAYBACK_RATE}
+                    onClick={() => setPlaybackRate((prev) => clampPlaybackRate(prev - PLAYBACK_RATE_STEP))}
+                    className="min-h-[36px] min-w-[36px] rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-sm font-mono font-semibold text-slate-700 disabled:opacity-40"
                   >
-                    {opt.label}
+                    −
                   </button>
-                ))}
+                  <span className="min-w-[56px] text-center text-sm font-mono tabular-nums font-semibold text-blue-600">
+                    {formatPlaybackRate(playbackRate)}
+                  </span>
+                  <button
+                    type="button"
+                    aria-label="Accélérer de 0.01x"
+                    disabled={playbackRate >= MAX_PLAYBACK_RATE}
+                    onClick={() => setPlaybackRate((prev) => clampPlaybackRate(prev + PLAYBACK_RATE_STEP))}
+                    className="min-h-[36px] min-w-[36px] rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-sm font-mono font-semibold text-slate-700 disabled:opacity-40"
+                  >
+                    +
+                  </button>
+                  {playbackRate !== 1 && (
+                    <button
+                      type="button"
+                      onClick={() => setPlaybackRate(1)}
+                      className="ml-1 text-xs font-medium text-slate-500 hover:text-slate-900 underline underline-offset-2"
+                    >
+                      1x
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="pt-1">
+                <div className="min-h-[44px] flex items-center">
+                  <input
+                    id="playback-speed-slider"
+                    type="range"
+                    min={MIN_PLAYBACK_RATE}
+                    max={MAX_PLAYBACK_RATE}
+                    step={PLAYBACK_RATE_STEP}
+                    value={playbackRate}
+                    aria-label="Vitesse de lecture"
+                    onChange={(e) => setPlaybackRate(clampPlaybackRate(Number(e.target.value)))}
+                    className="w-full h-1.5 rounded-full bg-slate-200 accent-blue-600 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-2"
+                  />
+                </div>
+
+                <div className="flex items-center justify-between text-[11px] font-mono tabular-nums text-slate-400">
+                  {SPEED_MARKS.map((mark) => (
+                    <button
+                      key={mark}
+                      type="button"
+                      onClick={() => setPlaybackRate(mark)}
+                      className={`py-1 px-1 transition-colors ${
+                        playbackRate === mark
+                          ? 'text-blue-600 font-semibold'
+                          : 'hover:text-slate-700'
+                      }`}
+                    >
+                      {formatPlaybackRate(mark)}
+                    </button>
+                  ))}
+                </div>
               </div>
             </div>
 
@@ -2738,7 +2815,7 @@ export default function App() {
             <div className="min-w-0 space-y-1">
               <h2 className="text-xs font-medium text-slate-500 truncate">
                 {loadedSessionType === 'correction' ? 'Correction · ' : ''}
-                {loadedSpeakerOption.name} ({formatVoiceEngineLabel(loadedEngine)}) · {playbackRate}x
+                {loadedSpeakerOption.name} ({formatVoiceEngineLabel(loadedEngine)}) · {formatPlaybackRate(playbackRate)}
               </h2>
               {loadedExpression && (
                 <p className="font-display text-lg sm:text-xl font-semibold text-slate-900 leading-snug break-words">
