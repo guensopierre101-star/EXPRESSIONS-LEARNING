@@ -1315,7 +1315,7 @@ async function startServer() {
               text: script,
               speaker,
               speed: 0.92,
-              timeoutMs: 18000,
+              timeoutMs: 60000,
             });
             result = {
               engine,
@@ -1404,7 +1404,7 @@ async function startServer() {
                   text: cleaned,
                   speaker,
                   speed: 0.94,
-                  timeoutMs: 12000,
+                  timeoutMs: 45000,
                 });
                 return {
                   audioBase64: kokoro.audioBase64,

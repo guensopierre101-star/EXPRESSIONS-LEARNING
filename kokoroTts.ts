@@ -7,14 +7,14 @@ import {
 } from './deepgramTts.ts';
 import type { DeepgramCoachSpeaker } from './deepgramTts.ts';
 
-export type KokoroVoiceId = 'af_bella' | 'am_onyx';
+export type KokoroVoiceId = 'af_bella' | 'am_michael';
 
 const KOKORO_CPU_VOICE_SPACE = 'ysharma/Make_Custom_Voices_With_KokoroTTS';
 const MAX_KOKORO_CACHE = 240;
 
 const SPEAKER_TO_KOKORO_VOICE: Record<DeepgramCoachSpeaker, KokoroVoiceId> = {
   'aura-2-andromeda-en': 'af_bella',
-  'aura-2-arcas-en': 'am_onyx',
+  'aura-2-arcas-en': 'am_michael',
 };
 
 export interface KokoroSynthesisResult {
@@ -127,18 +127,17 @@ async function synthesizeLocalKokoro(
   speed: number,
   timeoutMs: number
 ): Promise<Buffer> {
-  return withTimeout(
-    enqueueLocalKokoro(
-      () =>
-        new Promise<Buffer>((resolve, reject) => {
-          const worker = getLocalKokoroWorker();
-          const id = ++localWorkerSeq;
-          localWorkerPending.set(id, { resolve, reject });
-          worker.postMessage({ id, cleanText, voice, speed });
-        })
-    ),
-    timeoutMs,
-    'Synthèse locale Kokoro q8 expirée'
+  return enqueueLocalKokoro(() =>
+    withTimeout(
+      new Promise<Buffer>((resolve, reject) => {
+        const worker = getLocalKokoroWorker();
+        const id = ++localWorkerSeq;
+        localWorkerPending.set(id, { resolve, reject });
+        worker.postMessage({ id, cleanText, voice, speed });
+      }),
+      timeoutMs,
+      'Synthèse locale Kokoro q8 expirée'
+    )
   );
 }
 
@@ -254,7 +253,7 @@ export async function synthesizeWithKokoroTts(options: {
     return cached;
   }
 
-  const timeoutMs = options.timeoutMs ?? 20000;
+  const timeoutMs = options.timeoutMs ?? 45000;
   const deadlineMs = Date.now() + timeoutMs;
   const errors: string[] = [];
   let buffer: Buffer | null = null;
@@ -268,7 +267,7 @@ export async function synthesizeWithKokoroTts(options: {
     if (remaining < 1500) {
       throw new Error('Budget de temps Kokoro distant épuisé.');
     }
-    const capMs = Math.min(remaining, 4800);
+    const capMs = Math.min(remaining, 6000);
     const url = await predictOnSpace(
       KOKORO_CPU_VOICE_SPACE,
       '/text_to_speech',
@@ -278,7 +277,7 @@ export async function synthesizeWithKokoroTts(options: {
       },
       capMs
     );
-    const dlCapMs = Math.min(Math.max(1500, deadlineMs - Date.now()), 3500);
+    const dlCapMs = Math.min(Math.max(1500, deadlineMs - Date.now()), 4000);
     return downloadAudioFromUrl(url, dlCapMs);
   };
 
@@ -287,17 +286,14 @@ export async function synthesizeWithKokoroTts(options: {
     if (remaining < 2200) {
       throw new Error('Budget de temps local Kokoro q8 épuisé.');
     }
-    const localCapMs = Math.min(remaining, 22000);
+    const localCapMs = Math.min(Math.max(remaining, 25000), 45000);
     const localBuf = await synthesizeLocalKokoro(cleanText, voice, speed, localCapMs);
     return { buffer: localBuf, mimeType: 'audio/wav' };
   };
 
-  const supportsRemoteVoiceSpace = voice !== 'am_onyx';
-  const workers = !supportsRemoteVoiceSpace
-    ? [tryLocalQ8]
-    : preferLocalFirst || localInFlightCount === 0
-      ? [tryLocalQ8, tryRemoteVoiceSpace]
-      : [tryRemoteVoiceSpace, tryLocalQ8];
+  const workers = preferLocalFirst
+    ? [tryLocalQ8, tryRemoteVoiceSpace]
+    : [tryRemoteVoiceSpace, tryLocalQ8];
 
   for (const worker of workers) {
     if (buffer) break;
@@ -334,8 +330,12 @@ export async function synthesizeWithKokoroTts(options: {
 }
 
 setTimeout(() => {
-  // Pre-warm local Kokoro q8 (~84 MiB) ONNX weights once in background so voices stay fast
-  void synthesizeLocalKokoro('Hi.', 'am_onyx', 0.94, 30000).catch(() => {
+  void getSpaceClient(KOKORO_CPU_VOICE_SPACE).catch(() => {
+    // Ignore background pre-warm error; lazy connect retries on demand
+  });
+
+  // Pre-warm local Kokoro q8 (~84 MiB) ONNX weights once in background so fallback stays fast
+  void synthesizeLocalKokoro('Hi.', 'am_michael', 0.94, 30000).catch(() => {
     // Ignore background local warmup failure
   });
 }, 250);

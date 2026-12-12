@@ -1229,6 +1229,12 @@ export default function App() {
 
       const resolvedSpeaker = scriptPayload.speaker || speaker;
 
+      if (sentenceTexts.length > 1) {
+        void fetchSentenceAudio(sentenceTexts[1], resolvedSpeaker).catch(() => {
+          // Non-blocking warm prefetch for sentence 2
+        });
+      }
+
       const firstAudio = await fetchSentenceAudio(sentenceTexts[0], resolvedSpeaker);
 
       if (prefetchSessionRef.current !== sessionId) return;
@@ -1337,6 +1343,11 @@ export default function App() {
       }
 
       const resolvedSpeaker = payload.speaker || speaker;
+      if (sentenceTexts.length > 1) {
+        void fetchSentenceAudio(sentenceTexts[1], resolvedSpeaker).catch(() => {
+          // Non-blocking warm prefetch for sentence 2
+        });
+      }
       const firstAudio = await fetchSentenceAudio(sentenceTexts[0], resolvedSpeaker);
 
       if (prefetchSessionRef.current !== sessionId) return;
@@ -1941,7 +1952,7 @@ export default function App() {
           return;
         }
         void playAudioSource(src, 'sequence', nextIdx, true);
-      }, 600);
+      }, 200);
     };
 
     const nextSentence = list[nextIdx];
