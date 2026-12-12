@@ -330,60 +330,12 @@ Important rules:
 - Use "Example 1:" and "Example 2:" (never bare numbered bullets like "1." or "2.").
 - NEVER use markdown formatting (no **, no *, no #, no bullet points), NEVER write JSON, and NEVER write bracketed tags like [laugh], [chuckle], or [pause].`;
 
-let cachedGroqModels: { models: string[]; expiresAt: number } | null = null;
-
-async function getAvailableGroqChatModels(apiKey: string): Promise<string[]> {
-  if (cachedGroqModels && Date.now() < cachedGroqModels.expiresAt) {
-    return cachedGroqModels.models;
-  }
-
-  const preferredOrder = [
-    'llama-3.1-8b-instant',
-    'openai/gpt-oss-20b',
-    'llama-3.3-70b-versatile',
-    'meta-llama/llama-4-scout-17b-16e-instruct',
-    'meta-llama/llama-4-maverick-17b-128e-instruct',
-    'qwen/qwen3-32b',
-    'openai/gpt-oss-120b',
-  ];
-
-  try {
-    const res = await fetch(`${GROQ_API_BASE}/models`, {
-      headers: { Authorization: `Bearer ${apiKey}` },
-      signal: AbortSignal.timeout(10000),
-    });
-    if (res.ok) {
-      const json = (await res.json()) as { data?: Array<{ id?: string }> };
-      const allIds = (json.data || [])
-        .map((m) => m.id || '')
-        .filter(
-          (id) =>
-            id.length > 0 &&
-            !id.includes('whisper') &&
-            !id.includes('guard') &&
-            !id.includes('tts') &&
-            !id.includes('orpheus') &&
-            !id.includes('safeguard')
-        );
-
-      if (allIds.length > 0) {
-        const ordered = [
-          ...preferredOrder.filter((id) => allIds.includes(id)),
-          ...allIds.filter((id) => !preferredOrder.includes(id)),
-        ];
-        cachedGroqModels = {
-          models: ordered,
-          expiresAt: Date.now() + 5 * 60 * 1000,
-        };
-        return ordered;
-      }
-    }
-  } catch {
-    // Fall back to static list if /models fails
-  }
-
-  return ['llama-3.1-8b-instant', 'openai/gpt-oss-20b'];
-}
+const GROQ_FAST_CHAT_MODELS = [
+  'llama-3.1-8b-instant',
+  'openai/gpt-oss-20b',
+  'llama-3.3-70b-versatile',
+  'meta-llama/llama-4-scout-17b-16e-instruct',
+] as const;
 
 async function generateOralCoachScriptWithGemini(expression: string): Promise<string> {
   const clients = getGeminiClients();
@@ -499,7 +451,7 @@ async function generateOralCoachScript(
         errors.join(' | ')
       );
     }
-    const modelsToTry = await getAvailableGroqChatModels(groqApiKey);
+    const modelsToTry = GROQ_FAST_CHAT_MODELS;
 
     for (const model of modelsToTry.slice(0, 4)) {
       try {
@@ -591,40 +543,23 @@ async function generateOralCoachScript(
   throw new Error(errors[0] || manualBrainHint() || 'Impossible de générer l’explication vocale.');
 }
 
-const SPEAKING_CORRECTION_SYSTEM_PROMPT = `You are a patient, attentive, and practical English speaking coach for a beginner learner.
+const SPEAKING_CORRECTION_SYSTEM_PROMPT = `You are a practical, friendly English speaking coach for a beginner learner.
 
-The learner is practicing speaking English by using or explaining a target word or expression.
-You will receive:
+You receive:
 1. Target word or expression
-2. Text transcript of what the learner actually said
+2. Transcript of what the learner said
 
-YOUR JOB (BE SPECIFIC, NEVER VAGUE):
-1. Repeat What They Said:
-   - Start with: "You said: ..." and repeat their exact words clearly so the feedback feels personal and direct.
-2. Check Meaning & Accuracy Directly Against Their Words:
-   - Do NOT give vague praise like just "Good try" or "Nice job" and stop there.
-   - Directly inspect the words they used. Did they explain the true meaning, or did they confuse it with a literal meaning or another word? Did they use the target word or expression in the right place?
-   - Explain clearly in simple English what worked in their sentence AND what sounded incomplete, confusing, or unnatural, naming the exact words from their sentence and giving the simple reason why.
-3. Fix Grammar, Prepositions, and Word Choice Clearly:
-   - If they made any grammar, tense, preposition, article, or word-order mistake (even small ones), point out the exact mistake and explain the fix simply (for example: "You said 'grateful to your help', but we say 'grateful for your help' because we use 'for' before the help someone gives us.").
-   - Even if their meaning was right, show them how to make their exact idea sound smoother and more natural like a native speaker.
-4. Give Clear Improved Sentences:
-   - Give ONE clean, natural version of their own idea starting with: "A better way to say this is: ..."
-   - Give ONE second everyday example using the target word or expression starting with: "Another easy example is: ..."
-5. Practical Takeaway:
-   - End with ONE short, memorable rule or reminder so they know how to use this word or expression confidently next time.
+OUTPUT RULES (STRICT — MAXIMUM 4 SHORT SENTENCES, ABOUT 45 WORDS TOTAL):
+1. Sentence 1 (under 12 words): Briefly note what the learner tried or meant WITHOUT repeating their full sentence.
+2. Sentence 2 (short, specific): Clearly state what worked or fix their exact grammar/meaning mistake in simple everyday English.
+3. Sentence 3 (short, natural): Give ONE cleaner version starting with "Better way:" or "Try saying:".
+4. Sentence 4 (short takeaway): Give ONE quick, memorable tip for next time.
 
-IMPORTANT RULES:
-- Base your feedback ONLY on the words in the transcript. NEVER invent words they did not say.
-- If a word in the transcript is clearly a slight sound-alike or speech-recognition slip for the target word (for example "brake" for "break", or "great full" for "grateful"), kindly acknowledge what they likely meant and give feedback on their intended sentence while gently noting the clear pronunciation if needed.
-- Never be vague. Always connect your explanation directly to what the learner actually said.
-- Keep every explanation in very easy, everyday English without academic grammar terms.
-
-SPOKEN VOICE FORMATTING RULES (CRITICAL FOR AUDIO):
-- Write ONLY smooth, natural spoken sentences and short paragraphs. NEVER use dashes (-), bullet points, or numbered lists.
-- Keep sentences short and easy to listen to (about 6 to 11 words per sentence), using commas (,) or short pauses (...) so the voice speaks calmly and clearly.
+CRITICAL FORMATTING:
+- Maximum 4 short sentences total (around 45 words total).
+- Never repeat the learner's full text.
 - End every sentence cleanly with a period, question mark, or exclamation mark.
-- NEVER use markdown formatting (no **, no *, no #, no bullet points), NEVER write JSON, and NEVER write bracketed tags like [laugh] or [pause].`;
+- Never use markdown (**, *, #), dashes (-), bullets, numbered lists, JSON, or bracketed tags.`;
 
 function detectAudioMimeType(buffer: Buffer, hintedMime?: string): string {
   if (buffer.length >= 4) {
@@ -748,39 +683,61 @@ async function transcribeSpeechWithGroq(
     ? `This is an English conversation practice session. Target phrase: ${cleanTarget}.`
     : 'This is an English conversation practice session.';
 
-  const form = new FormData();
-  const blob = new Blob([new Uint8Array(audioBuffer)], { type: safeType });
-  form.append('file', blob, fileName);
-  form.append('model', 'whisper-large-v3');
-  form.append('language', 'en');
-  form.append('prompt', whisperPrompt);
-  form.append('temperature', '0');
-  form.append('response_format', 'verbose_json');
-
-  const response = await fetch(`${GROQ_API_BASE}/audio/transcriptions`, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-    },
-    body: form,
-    signal: AbortSignal.timeout(30000),
-  });
-
-  if (!response.ok) {
-    const errBody = await response.text().catch(() => '');
-    if (response.status === 401) {
-      throw new Error(
-        'Votre clé Groq est invalide ou expirée. Vérifiez-la dans « Mes clés API ».'
-      );
-    }
-    throw new Error(`Groq Whisper (${response.status}): ${errBody.slice(0, 160)}`);
-  }
-
-  const payload = (await response.json()) as {
+  const whisperModels = ['whisper-large-v3-turbo', 'whisper-large-v3'] as const;
+  let payload: {
     text?: string;
     duration?: number;
     segments?: WhisperSegment[];
-  };
+  } | null = null;
+  let lastErr: Error | null = null;
+
+  for (const whisperModel of whisperModels) {
+    try {
+      const form = new FormData();
+      const blob = new Blob([new Uint8Array(audioBuffer)], { type: safeType });
+      form.append('file', blob, fileName);
+      form.append('model', whisperModel);
+      form.append('language', 'en');
+      form.append('prompt', whisperPrompt);
+      form.append('temperature', '0');
+      form.append('response_format', 'verbose_json');
+
+      const response = await fetch(`${GROQ_API_BASE}/audio/transcriptions`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: form,
+        signal: AbortSignal.timeout(20000),
+      });
+
+      if (!response.ok) {
+        const errBody = await response.text().catch(() => '');
+        if (response.status === 401) {
+          throw new Error(
+            'Votre clé Groq est invalide ou expirée. Vérifiez-la dans « Mes clés API ».'
+          );
+        }
+        throw new Error(`Groq Whisper (${response.status}): ${errBody.slice(0, 160)}`);
+      }
+
+      payload = (await response.json()) as {
+        text?: string;
+        duration?: number;
+        segments?: WhisperSegment[];
+      };
+      break;
+    } catch (err) {
+      lastErr = err instanceof Error ? err : new Error(String(err));
+      if (lastErr.message.includes('clé Groq est invalide')) {
+        throw lastErr;
+      }
+    }
+  }
+
+  if (!payload) {
+    throw lastErr || new Error('Échec de transcription Groq Whisper.');
+  }
 
   const segments = Array.isArray(payload.segments) ? payload.segments : [];
   let candidateText = sanitizeText(payload.text || '', 600);
@@ -909,10 +866,9 @@ async function transcribeLearnerSpeech(
   mimeType: string,
   targetExpression: string
 ): Promise<string> {
-  // Groq Whisper et Gemini savent transcrire ; NVIDIA NIM ne transcrit pas.
-  // Par défaut (auto / Gemini cerveau 1), on essaie Gemini d'abord, puis Groq Whisper en secours.
+  // Groq Whisper est ultra-rapide pour l'analyse vocale ; Gemini sert de secours (sauf choix manuel Gemini).
   const order: Array<'groq' | 'gemini'> =
-    getPreferredBrain() === 'groq' ? ['groq', 'gemini'] : ['gemini', 'groq'];
+    getPreferredBrain() === 'gemini' ? ['gemini', 'groq'] : ['groq', 'gemini'];
   let lastError: Error | null = null;
   let rateLimited = false;
 
@@ -951,11 +907,11 @@ async function generateSpeakingCorrectionScriptWithGemini(
 
   const response = await clients.ai.models.generateContent({
     model: GEMINI_LITE_MODEL,
-    contents: `Target word or expression: ${expression}\nWhat the learner said: "${spokenText}"\nAnalyze the learner's exact words thoroughly. Do NOT be vague: quote what they said, clearly explain whether their meaning and grammar work or need fixing (and why), give a natural improved version of their exact idea, plus one more everyday example and a clear takeaway.`,
+    contents: `Target: ${expression}\nLearner said: "${spokenText}"\nGive a short 4-sentence correction (about 45 words total). Sentence 1 must be under 12 words and must not repeat their full sentence.`,
     config: {
       systemInstruction: SPEAKING_CORRECTION_SYSTEM_PROMPT,
-      temperature: 0.4,
-      maxOutputTokens: 1536,
+      temperature: 0.3,
+      maxOutputTokens: 250,
     },
   });
 
@@ -964,7 +920,7 @@ async function generateSpeakingCorrectionScriptWithGemini(
     throw new Error('Réponse vide de Gemini.');
   }
   const script = normalizeCoachScript(rawContent);
-  if (script.length < 20) {
+  if (script.length < 15) {
     throw new Error('Correction vocale Gemini trop courte.');
   }
   return script;
@@ -976,32 +932,17 @@ async function generateSpeakingCorrectionScript(
   spokenText: string
 ): Promise<string> {
   const errors: string[] = [];
-  const userPrompt = `Target word or expression: ${expression}\nWhat the learner said: "${spokenText}"\nAnalyze the learner's exact words thoroughly. Do NOT be vague: quote what they said, clearly explain whether their meaning and grammar work or need fixing (and why), give a natural improved version of their exact idea, plus one more everyday example and a clear takeaway.`;
+  const userPrompt = `Target: ${expression}\nLearner said: "${spokenText}"\nGive a short 4-sentence correction (about 45 words total). Sentence 1 must be under 12 words and must not repeat their full sentence.`;
 
-  if (brainAllows('gemini') && getGeminiClients()) {
-    try {
-      return await generateSpeakingCorrectionScriptWithGemini(expression, spokenText);
-    } catch (geminiErr) {
-      const geminiMsg = geminiErr instanceof Error ? geminiErr.message : String(geminiErr);
-      errors.push(`${GEMINI_LITE_MODEL}: ${geminiMsg}`);
-    }
-  }
+  const runGroqCorrection = async (): Promise<string | null> => {
+    if (!groqApiKey || !brainAllows('groq')) return null;
 
-  if (groqApiKey && brainAllows('groq')) {
-    if (errors.length > 0) {
-      console.warn(
-        '[LLM] Correction Gemini indisponible/saturée, bascule vers Groq:',
-        errors.join(' | ')
-      );
-    }
-    const modelsToTry = await getAvailableGroqChatModels(groqApiKey);
-
-    for (const model of modelsToTry.slice(0, 4)) {
+    for (const model of GROQ_FAST_CHAT_MODELS) {
       try {
         const requestBody: Record<string, unknown> = {
           model,
-          temperature: 0.4,
-          max_completion_tokens: 1536,
+          temperature: 0.3,
+          max_completion_tokens: 250,
           messages: [
             { role: 'system', content: SPEAKING_CORRECTION_SYSTEM_PROMPT },
             {
@@ -1044,7 +985,7 @@ async function generateSpeakingCorrectionScript(
         }
 
         const script = normalizeCoachScript(rawContent);
-        if (script.length >= 20) {
+        if (script.length >= 15) {
           return script;
         }
         throw new Error('Correction vocale générée trop courte.');
@@ -1056,22 +997,48 @@ async function generateSpeakingCorrectionScript(
         }
       }
     }
+    return null;
+  };
+
+  const runGeminiCorrection = async (): Promise<string | null> => {
+    if (!brainAllows('gemini') || !getGeminiClients()) return null;
+    try {
+      return await generateSpeakingCorrectionScriptWithGemini(expression, spokenText);
+    } catch (geminiErr) {
+      const geminiMsg = geminiErr instanceof Error ? geminiErr.message : String(geminiErr);
+      errors.push(`${GEMINI_LITE_MODEL}: ${geminiMsg}`);
+      return null;
+    }
+  };
+
+  // Pour la correction orale rapide : Groq llama-3.1-8b-instant d'abord par défaut, Gemini en secours.
+  const firstStep = getPreferredBrain() === 'gemini' ? runGeminiCorrection : runGroqCorrection;
+  const secondStep = getPreferredBrain() === 'gemini' ? runGroqCorrection : runGeminiCorrection;
+
+  const firstResult = await firstStep();
+  if (firstResult) return firstResult;
+
+  if (errors.length > 0 && getPreferredBrain() === 'auto') {
+    console.warn('[LLM] Correction rapide indisponible, bascule vers le moteur de secours:', errors.join(' | '));
   }
+
+  const secondResult = await secondStep();
+  if (secondResult) return secondResult;
 
   const nvidiaApiKey = getNvidiaApiKey();
   if (nvidiaApiKey && brainAllows('nvidia')) {
     try {
       console.warn(
-        '[LLM] Correction Gemini et Groq indisponibles/saturées, bascule vers NVIDIA NIM:',
+        '[LLM] Correction Groq et Gemini indisponibles/saturées, bascule vers NVIDIA NIM:',
         errors.join(' | ')
       );
       return await generateCoachTextWithNvidiaNim(
         nvidiaApiKey,
         SPEAKING_CORRECTION_SYSTEM_PROMPT,
         userPrompt,
-        0.4,
-        1536,
-        20
+        0.3,
+        250,
+        15
       );
     } catch (nvidiaErr) {
       const nvidiaMsg = nvidiaErr instanceof Error ? nvidiaErr.message : String(nvidiaErr);
@@ -1178,6 +1145,7 @@ async function startServer() {
 
       try {
         let transcript = typedAttempt;
+        let transcriptionMs = 0;
         if (audioBuffer) {
           const mime = (audioMime || '').toLowerCase();
           if (
@@ -1196,12 +1164,20 @@ async function startServer() {
             });
             return;
           }
-          transcript = await transcribeLearnerSpeech(
-            groqApiKey,
-            audioBuffer,
-            audioMime,
-            expression
-          );
+          const sttStartMs = Date.now();
+          console.time('[TIMING] (a) groq_transcription');
+          try {
+            transcript = await transcribeLearnerSpeech(
+              groqApiKey,
+              audioBuffer,
+              audioMime,
+              expression
+            );
+          } finally {
+            console.timeEnd('[TIMING] (a) groq_transcription');
+            transcriptionMs = Date.now() - sttStartMs;
+            console.log(`[TIMING] (a) groq_transcription: ${transcriptionMs}ms`);
+          }
           if (transcript.length < 2) {
             res.status(400).json({
               error: 'Aucune parole détectée. Parlez clairement en anglais près du micro puis réessayez.',
@@ -1210,12 +1186,27 @@ async function startServer() {
           }
         }
 
-        const script = await generateSpeakingCorrectionScript(groqApiKey, expression, transcript);
+        const correctionStartMs = Date.now();
+        console.time('[TIMING] (b) groq_correction');
+        let script = '';
+        let correctionMs = 0;
+        try {
+          script = await generateSpeakingCorrectionScript(groqApiKey, expression, transcript);
+        } finally {
+          console.timeEnd('[TIMING] (b) groq_correction');
+          correctionMs = Date.now() - correctionStartMs;
+          console.log(`[TIMING] (b) groq_correction: ${correctionMs}ms`);
+        }
+
         res.setHeader('Cache-Control', 'no-store');
         res.json({
           transcript,
           script,
           speaker,
+          timings: {
+            transcriptionMs,
+            correctionMs,
+          },
         });
       } catch (err) {
         const message =
@@ -1383,27 +1374,35 @@ async function startServer() {
     }
 
     const speaker = resolveDeepgramSpeaker(req.body?.speaker);
-    const ttsCacheKey = `${getPreferredVoice()}::${speaker}::${cleaned}`;
+    const rawSpeed = req.body?.speed;
+    const speed =
+      typeof rawSpeed === 'number' && Number.isFinite(rawSpeed)
+        ? Math.max(0.5, Math.min(2.0, Number(rawSpeed.toFixed(2))))
+        : 0.94;
+    const warmupOnly = req.body?.warmup === true;
+    const ttsCacheKey = `${getPreferredVoice()}::${speaker}::${speed.toFixed(2)}::${cleaned}`;
 
     const cachedTts = ttsAudioCache.get(ttsCacheKey);
     if (cachedTts) {
       res.setHeader('Cache-Control', 'no-store');
-      res.json({ ...cachedTts, cached: true });
+      res.json({ ...cachedTts, cached: true, synthesisMs: 0 });
       return;
     }
 
     try {
+      const ttsStartMs = Date.now();
       let pending = inFlightTtsRequests.get(ttsCacheKey);
       if (!pending) {
         pending = (async (): Promise<CachedTtsPayload> => {
           let lastVoiceErr: unknown = null;
-          for (const engine of getVoiceOrder()) {
+          const engines: CoachVoiceEngine[] = warmupOnly ? ['kokoro'] : getVoiceOrder();
+          for (const engine of engines) {
             try {
               if (engine === 'kokoro') {
                 const kokoro = await synthesizeWithKokoroTts({
                   text: cleaned,
                   speaker,
-                  speed: 0.94,
+                  speed,
                   timeoutMs: 45000,
                 });
                 return {
@@ -1453,9 +1452,13 @@ async function startServer() {
       }
 
       const payload = await pending;
+      const synthesisMs = Date.now() - ttsStartMs;
+      if (!warmupOnly) {
+        console.log(`[TIMING] tts_piece (${payload.engine}, ${speed.toFixed(2)}x, ${cleaned.length}ch): ${synthesisMs}ms`);
+      }
       storeInBoundedMap(ttsAudioCache, MAX_TTS_CACHE, ttsCacheKey, payload);
       res.setHeader('Cache-Control', 'no-store');
-      res.json(payload);
+      res.json({ ...payload, synthesisMs });
     } catch (err) {
       const message =
         err instanceof Error

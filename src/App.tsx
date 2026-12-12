@@ -6,6 +6,7 @@ import {
   ChevronDown,
   ChevronUp,
   Clock,
+  Copy,
   History,
   KeyRound,
   Loader2,
@@ -88,6 +89,8 @@ interface CoachSentence {
   text: string;
   audioBase64?: string;
   mimeType?: string;
+  cachedSpeaker?: CoachSpeakerId;
+  cachedSpeed?: number;
 }
 
 interface CoachPayload {
@@ -111,6 +114,25 @@ interface CoachScriptPayload {
   speaker?: CoachSpeakerId;
   error?: string;
   sttFallbackSuggested?: boolean;
+  timings?: {
+    transcriptionMs?: number;
+    correctionMs?: number;
+  };
+}
+
+interface PracticeTimings {
+  transcriptionMs?: number;
+  correctionMs?: number;
+  firstAudioMs?: number;
+  totalMs?: number;
+}
+
+function buildSentenceCacheKey(
+  targetSpeaker: CoachSpeakerId,
+  text: string,
+  speed: number
+): string {
+  return `${targetSpeaker}::${speed.toFixed(2)}::${text}`;
 }
 
 interface BrowserSpeechRecognitionResultItem {
@@ -572,6 +594,9 @@ export default function App() {
 
   const [isLoading, setIsLoading] = useState(false);
   const [isCorrecting, setIsCorrecting] = useState(false);
+  const [isAudioLoading, setIsAudioLoading] = useState(false);
+  const [practiceTimings, setPracticeTimings] = useState<PracticeTimings | null>(null);
+  const [timingsCopied, setTimingsCopied] = useState(false);
   const [isRecording, setIsRecording] = useState(false);
   const [isWebSpeechListening, setIsWebSpeechListening] = useState(false);
   const [showWebSpeechFallback, setShowWebSpeechFallback] = useState(false);
@@ -649,6 +674,7 @@ export default function App() {
   const prefetchSessionRef = useRef<number>(0);
   const sequenceAdvanceTokenRef = useRef<number>(0);
   const interSentenceTimerRef = useRef<number | null>(null);
+  const practiceEndAtRef = useRef<number | null>(null);
   const activeLessonContextRef = useRef<{
     speaker: CoachSpeakerId;
     cacheKey: string;
@@ -689,6 +715,28 @@ export default function App() {
 
   const isAdmin = isAdminUser(authUser);
   const isAccessApproved = Boolean(authUser && (isAdmin || accessStatus === 'approved'));
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      void fetch('/api/tts', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...buildRequestHeaders(userKeysRef.current, enginePrefsRef.current),
+        },
+        body: JSON.stringify({
+          text: 'Hi.',
+          speaker,
+          speed: playbackRateRef.current,
+          warmup: true,
+        }),
+      }).catch(() => {
+        // Ignore silent Kokoro warmup error
+      });
+    }, 300);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   useEffect(() => {
     clearLegacySharedLocalHistory();
@@ -1025,9 +1073,10 @@ export default function App() {
   const fetchSentenceAudio = useCallback(
     async (
       text: string,
-      targetSpeaker: CoachSpeakerId
+      targetSpeaker: CoachSpeakerId,
+      targetSpeed: number = playbackRateRef.current
     ): Promise<CachedSentenceAudio> => {
-      const sentenceKey = `${targetSpeaker}::${text}`;
+      const sentenceKey = buildSentenceCacheKey(targetSpeaker, text, targetSpeed);
       const cached = sentenceCacheRef.current.get(sentenceKey);
       if (cached) {
         return cached;
@@ -1045,6 +1094,7 @@ export default function App() {
           body: JSON.stringify({
             text,
             speaker: targetSpeaker,
+            speed: targetSpeed,
           }),
         });
 
@@ -1083,11 +1133,23 @@ export default function App() {
   );
 
   const attachSentenceAudio = useCallback(
-    (index: number, text: string, audio: CachedSentenceAudio) => {
+    (
+      index: number,
+      text: string,
+      audio: CachedSentenceAudio,
+      cachedSpeaker?: CoachSpeakerId,
+      cachedSpeed?: number
+    ) => {
       const updateList = (prev: CoachSentence[]) =>
         prev.map((s, idx) =>
           idx === index && s.text === text
-            ? { ...s, audioBase64: audio.audioBase64, mimeType: audio.mimeType }
+            ? {
+                ...s,
+                audioBase64: audio.audioBase64,
+                mimeType: audio.mimeType,
+                cachedSpeaker: cachedSpeaker ?? s.cachedSpeaker,
+                cachedSpeed: cachedSpeed ?? s.cachedSpeed,
+              }
             : s
         );
       sentencesRef.current = updateList(sentencesRef.current);
@@ -1102,7 +1164,8 @@ export default function App() {
       sentenceTexts: string[],
       targetSpeaker: CoachSpeakerId,
       lessonCacheKey: string,
-      lessonEngine: VoiceEngine
+      lessonEngine: VoiceEngine,
+      targetSpeed: number = playbackRateRef.current
     ) => {
       let nextCursor = 1;
       const concurrency = Math.min(2, Math.max(1, sentenceTexts.length - 1));
@@ -1115,9 +1178,9 @@ export default function App() {
 
           const text = sentenceTexts[idx];
           try {
-            const audio = await fetchSentenceAudio(text, targetSpeaker);
+            const audio = await fetchSentenceAudio(text, targetSpeaker, targetSpeed);
             if (prefetchSessionRef.current !== sessionId) return;
-            attachSentenceAudio(idx, text, audio);
+            attachSentenceAudio(idx, text, audio, targetSpeaker, targetSpeed);
           } catch {
             // Keep silent during background prefetch; on-demand playback handles retries
           }
@@ -1256,24 +1319,32 @@ export default function App() {
       }
 
       const resolvedSpeaker = scriptPayload.speaker || speaker;
-
-      if (sentenceTexts.length > 1) {
-        void fetchSentenceAudio(sentenceTexts[1], resolvedSpeaker).catch(() => {
-          // Non-blocking warm prefetch for sentence 2
-        });
-      }
-
-      const firstAudio = await fetchSentenceAudio(sentenceTexts[0], resolvedSpeaker);
+      const activeSpeed = playbackRateRef.current;
+      const firstAudio = await fetchSentenceAudio(sentenceTexts[0], resolvedSpeaker, activeSpeed);
 
       if (prefetchSessionRef.current !== sessionId) return;
 
       const initialSentences: CoachSentence[] = sentenceTexts.map((text, idx) => {
         if (idx === 0) {
-          return { text, audioBase64: firstAudio.audioBase64, mimeType: firstAudio.mimeType };
+          return {
+            text,
+            audioBase64: firstAudio.audioBase64,
+            mimeType: firstAudio.mimeType,
+            cachedSpeaker: resolvedSpeaker,
+            cachedSpeed: activeSpeed,
+          };
         }
-        const cachedItem = sentenceCacheRef.current.get(`${resolvedSpeaker}::${text}`);
+        const cachedItem = sentenceCacheRef.current.get(
+          buildSentenceCacheKey(resolvedSpeaker, text, activeSpeed)
+        );
         return cachedItem
-          ? { text, audioBase64: cachedItem.audioBase64, mimeType: cachedItem.mimeType }
+          ? {
+              text,
+              audioBase64: cachedItem.audioBase64,
+              mimeType: cachedItem.mimeType,
+              cachedSpeaker: resolvedSpeaker,
+              cachedSpeed: activeSpeed,
+            }
           : { text };
       });
 
@@ -1306,7 +1377,8 @@ export default function App() {
           sentenceTexts,
           resolvedSpeaker,
           cacheKey,
-          firstAudio.engine
+          firstAudio.engine,
+          activeSpeed
         );
       }
 
@@ -1336,6 +1408,7 @@ export default function App() {
     setShowWebSpeechFallback(false);
     setSettingsOpen(false);
     setIsCorrecting(true);
+    setIsAudioLoading(false);
 
     if (audioRef.current) {
       audioRef.current.playbackRate = playbackRateRef.current;
@@ -1365,28 +1438,39 @@ export default function App() {
         );
       }
 
+      if (payload.timings) {
+        if (typeof payload.timings.transcriptionMs === 'number') {
+          console.log(`[TIMING] (a) groq_transcription: ${payload.timings.transcriptionMs}ms`);
+        }
+        if (typeof payload.timings.correctionMs === 'number') {
+          console.log(`[TIMING] (b) groq_correction: ${payload.timings.correctionMs}ms`);
+        }
+      }
+      setTimingsCopied(false);
+      setPracticeTimings({
+        transcriptionMs: payload.timings?.transcriptionMs,
+        correctionMs: payload.timings?.correctionMs,
+      });
+
       const sentenceTexts = splitCoachingParagraphsToSentences(payload.script);
       if (sentenceTexts.length === 0) {
         throw new Error('Aucune correction vocale exploitable reçue.');
       }
 
       const resolvedSpeaker = payload.speaker || speaker;
-      if (sentenceTexts.length > 1) {
-        void fetchSentenceAudio(sentenceTexts[1], resolvedSpeaker).catch(() => {
-          // Non-blocking warm prefetch for sentence 2
-        });
-      }
-      const firstAudio = await fetchSentenceAudio(sentenceTexts[0], resolvedSpeaker);
-
-      if (prefetchSessionRef.current !== sessionId) return;
-
-      const initialSentences: CoachSentence[] = sentenceTexts.map((text, idx) => {
-        if (idx === 0) {
-          return { text, audioBase64: firstAudio.audioBase64, mimeType: firstAudio.mimeType };
-        }
-        const cachedItem = sentenceCacheRef.current.get(`${resolvedSpeaker}::${text}`);
+      const activeSpeed = playbackRateRef.current;
+      const initialSentences: CoachSentence[] = sentenceTexts.map((text) => {
+        const cachedItem = sentenceCacheRef.current.get(
+          buildSentenceCacheKey(resolvedSpeaker, text, activeSpeed)
+        );
         return cachedItem
-          ? { text, audioBase64: cachedItem.audioBase64, mimeType: cachedItem.mimeType }
+          ? {
+              text,
+              audioBase64: cachedItem.audioBase64,
+              mimeType: cachedItem.mimeType,
+              cachedSpeaker: resolvedSpeaker,
+              cachedSpeed: activeSpeed,
+            }
           : { text };
       });
 
@@ -1399,26 +1483,65 @@ export default function App() {
       setLoadedSessionType('correction');
       setLoadedStudentTranscript(payload.transcript || null);
       setLoadedSpeaker(resolvedSpeaker);
-      setLoadedEngine(firstAudio.engine);
       setFullAudioBase64(null);
       setSentences(initialSentences);
       sentencesRef.current = initialSentences;
+      setActiveIndex(null);
+      activeIndexRef.current = null;
+      setPlayMode('sequence');
+      playModeRef.current = 'sequence';
+      setIsPlaying(false);
       setHeardIndices(new Set());
-      setShowTranscript(false);
+      setShowTranscript(true);
+      setIsCorrecting(false);
       recordPracticeEntry(cleanedExpr, resolvedSpeaker);
 
-      if (!initialSentences.every((s) => Boolean(s.audioBase64))) {
+      const firstAudioStartMs = Date.now();
+      const firstSentenceCached = initialSentences[0]?.audioBase64;
+      setIsAudioLoading(!firstSentenceCached);
+      console.time('[TIMING] (c) kokoro_first_audio');
+
+      let firstAudio: CachedSentenceAudio;
+      let firstAudioMs = 0;
+      try {
+        firstAudio = await fetchSentenceAudio(sentenceTexts[0], resolvedSpeaker, activeSpeed);
+      } finally {
+        console.timeEnd('[TIMING] (c) kokoro_first_audio');
+        firstAudioMs = Date.now() - firstAudioStartMs;
+        console.log(`[TIMING] (c) kokoro_first_audio: ${firstAudioMs}ms`);
+      }
+
+      if (prefetchSessionRef.current !== sessionId) {
+        setIsAudioLoading(false);
+        return;
+      }
+
+      setPracticeTimings((prev) => ({ ...prev, firstAudioMs }));
+      setIsAudioLoading(false);
+      setLoadedEngine(firstAudio.engine);
+      attachSentenceAudio(0, sentenceTexts[0], firstAudio, resolvedSpeaker, activeSpeed);
+
+      if (sentenceTexts.length > 1) {
         void prefetchRemainingSentences(
           sessionId,
           sentenceTexts,
           resolvedSpeaker,
           '',
-          firstAudio.engine
+          firstAudio.engine,
+          activeSpeed
         );
       }
 
       await playAudioSource(firstAudio.audioBase64, 'sequence', 0, true);
+      if (practiceEndAtRef.current !== null) {
+        const totalMs = Date.now() - practiceEndAtRef.current;
+        console.log(`[TIMING] (d) total_end_to_first_audio_play: ${totalMs}ms`);
+        setPracticeTimings((prev) => ({ ...prev, totalMs }));
+        practiceEndAtRef.current = null;
+      }
     } catch (err) {
+      setIsAudioLoading(false);
+      practiceEndAtRef.current = null;
       setError(err instanceof Error ? err.message : 'Erreur lors de la correction vocale.');
     } finally {
       setIsCorrecting(false);
@@ -1518,6 +1641,7 @@ export default function App() {
       setIsWebSpeechListening(false);
       speechRecognitionRef.current = null;
       if (finalTranscript.length >= 2) {
+        practiceEndAtRef.current = Date.now();
         void sendPracticePayload({
           expression: cleanedExpr,
           speaker,
@@ -1547,6 +1671,7 @@ export default function App() {
 
     if (isRecording) {
       const recorder = mediaRecorderRef.current;
+      practiceEndAtRef.current = Date.now();
       setIsRecording(false);
       if (recordingTimerRef.current !== null) {
         window.clearInterval(recordingTimerRef.current);
@@ -1854,15 +1979,22 @@ export default function App() {
     const targetSentence = sentences[target];
     if (!targetSentence) return;
 
+    const currentSpeed = playbackRateRef.current;
     const cachedItem = sentenceCacheRef.current.get(
-      `${loadedSpeaker}::${targetSentence.text}`
+      buildSentenceCacheKey(loadedSpeaker, targetSentence.text, currentSpeed)
     );
-    let src = targetSentence.audioBase64 || cachedItem?.audioBase64;
+    const matchingSentenceSrc =
+      targetSentence.audioBase64 &&
+      targetSentence.cachedSpeaker === loadedSpeaker &&
+      targetSentence.cachedSpeed === currentSpeed
+        ? targetSentence.audioBase64
+        : undefined;
+    let src = cachedItem?.audioBase64 || matchingSentenceSrc;
 
     if (!src) {
       try {
-        const fetched = await fetchSentenceAudio(targetSentence.text, loadedSpeaker);
-        attachSentenceAudio(target, targetSentence.text, fetched);
+        const fetched = await fetchSentenceAudio(targetSentence.text, loadedSpeaker, currentSpeed);
+        attachSentenceAudio(target, targetSentence.text, fetched, loadedSpeaker, currentSpeed);
         src = fetched.audioBase64;
       } catch (err) {
         setError(err instanceof Error ? err.message : 'Erreur lors de la lecture audio.');
@@ -1895,16 +2027,23 @@ export default function App() {
     }
     const firstSentence = sentences[0];
     if (!firstSentence) return;
+    const currentSpeed = playbackRateRef.current;
     const cachedFirst = sentenceCacheRef.current.get(
-      `${loadedSpeaker}::${firstSentence.text}`
+      buildSentenceCacheKey(loadedSpeaker, firstSentence.text, currentSpeed)
     );
-    const firstSrc = firstSentence.audioBase64 || cachedFirst?.audioBase64;
+    const matchingFirstSrc =
+      firstSentence.audioBase64 &&
+      firstSentence.cachedSpeaker === loadedSpeaker &&
+      firstSentence.cachedSpeed === currentSpeed
+        ? firstSentence.audioBase64
+        : undefined;
+    const firstSrc = cachedFirst?.audioBase64 || matchingFirstSrc;
     if (firstSrc) {
       await playAudioSource(firstSrc, 'sequence', 0, true);
     } else {
       try {
-        const fetched = await fetchSentenceAudio(firstSentence.text, loadedSpeaker);
-        attachSentenceAudio(0, firstSentence.text, fetched);
+        const fetched = await fetchSentenceAudio(firstSentence.text, loadedSpeaker, currentSpeed);
+        attachSentenceAudio(0, firstSentence.text, fetched, loadedSpeaker, currentSpeed);
         await playAudioSource(fetched.audioBase64, 'sequence', 0, true);
       } catch (err) {
         setError(err instanceof Error ? err.message : 'Erreur lors de la lecture audio.');
@@ -1927,8 +2066,15 @@ export default function App() {
       return;
     }
 
-    const sentenceKey = `${loadedSpeaker}::${item.text}`;
-    const existingSrc = item.audioBase64 || sentenceCacheRef.current.get(sentenceKey)?.audioBase64;
+    const currentSpeed = playbackRateRef.current;
+    const sentenceKey = buildSentenceCacheKey(loadedSpeaker, item.text, currentSpeed);
+    const matchingItemSrc =
+      item.audioBase64 &&
+      item.cachedSpeaker === loadedSpeaker &&
+      item.cachedSpeed === currentSpeed
+        ? item.audioBase64
+        : undefined;
+    const existingSrc = sentenceCacheRef.current.get(sentenceKey)?.audioBase64 || matchingItemSrc;
 
     if (existingSrc) {
       await playAudioSource(existingSrc, 'single', index, true);
@@ -1937,8 +2083,8 @@ export default function App() {
 
     setLoadingSentenceIndex(index);
     try {
-      const fetched = await fetchSentenceAudio(item.text, loadedSpeaker);
-      attachSentenceAudio(index, item.text, fetched);
+      const fetched = await fetchSentenceAudio(item.text, loadedSpeaker, currentSpeed);
+      attachSentenceAudio(index, item.text, fetched, loadedSpeaker, currentSpeed);
       await playAudioSource(fetched.audioBase64, 'single', index, true);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Erreur lors de la lecture de la phrase.');
@@ -1987,10 +2133,17 @@ export default function App() {
 
     const nextSentence = list[nextIdx];
     const ctx = activeLessonContextRef.current;
+    const currentSpeed = playbackRateRef.current;
+    const matchingNextSrc =
+      nextSentence?.audioBase64 &&
+      nextSentence.cachedSpeaker === ctx.speaker &&
+      nextSentence.cachedSpeed === currentSpeed
+        ? nextSentence.audioBase64
+        : undefined;
     const nextSrc =
-      nextSentence?.audioBase64 ||
-      sentenceCacheRef.current.get(`${ctx.speaker}::${nextSentence?.text || ''}`)
-        ?.audioBase64;
+      sentenceCacheRef.current.get(
+        buildSentenceCacheKey(ctx.speaker, nextSentence?.text || '', currentSpeed)
+      )?.audioBase64 || matchingNextSrc;
 
     if (nextSrc) {
       scheduleNextPlay(nextSrc);
@@ -2003,7 +2156,7 @@ export default function App() {
       return;
     }
 
-    void fetchSentenceAudio(nextSentence.text, ctx.speaker)
+    void fetchSentenceAudio(nextSentence.text, ctx.speaker, currentSpeed)
       .then((fetched) => {
         if (
           prefetchSessionRef.current !== sessionId ||
@@ -2012,7 +2165,7 @@ export default function App() {
         ) {
           return;
         }
-        attachSentenceAudio(nextIdx, nextSentence.text, fetched);
+        attachSentenceAudio(nextIdx, nextSentence.text, fetched, ctx.speaker, currentSpeed);
         scheduleNextPlay(fetched.audioBase64);
       })
       .catch(() => {
@@ -2866,13 +3019,21 @@ export default function App() {
             </div>
 
             <div className="space-y-2.5 border-t border-slate-100 pt-3">
-              <div className="flex items-center justify-between text-xs font-mono tabular-nums text-slate-500">
-                <span>
-                  {playMode === 'sequence' && activeIndex !== null
-                    ? `Phrase ${activeIndex + 1} / ${totalSentences}`
-                    : playMode === 'single' && activeIndex !== null
-                      ? `Phrase ${activeIndex + 1}`
-                      : 'Audio du coach'}
+              <div className="flex items-center justify-between gap-2 text-xs font-mono tabular-nums text-slate-500">
+                <span className="inline-flex items-center gap-2 min-w-0">
+                  <span>
+                    {playMode === 'sequence' && activeIndex !== null
+                      ? `Phrase ${activeIndex + 1} / ${totalSentences}`
+                      : playMode === 'single' && activeIndex !== null
+                        ? `Phrase ${activeIndex + 1}`
+                        : 'Audio du coach'}
+                  </span>
+                  {isAudioLoading && (
+                    <span className="inline-flex items-center gap-1 font-sans font-medium text-blue-600">
+                      <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                      <span>Audio loading...</span>
+                    </span>
+                  )}
                 </span>
                 <span>
                   {formatTime(currentTime)} / {formatTime(duration)}
@@ -3013,6 +3174,100 @@ export default function App() {
                 </ul>
               </div>
             )}
+          </section>
+        )}
+
+        {practiceTimings && (
+          <section
+            aria-label="Timings"
+            className="w-full min-w-0 bg-white border border-slate-200 rounded-2xl p-3.5 sm:p-4 space-y-2"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-xs font-semibold text-slate-700">Timings</h3>
+              <button
+                type="button"
+                onClick={() => {
+                  const lines = [
+                    `(a) Groq transcription: ${typeof practiceTimings.transcriptionMs === 'number' ? `${practiceTimings.transcriptionMs} ms` : '—'}`,
+                    `(b) Groq correction: ${typeof practiceTimings.correctionMs === 'number' ? `${practiceTimings.correctionMs} ms` : '—'}`,
+                    `(c) Kokoro first audio: ${typeof practiceTimings.firstAudioMs === 'number' ? `${practiceTimings.firstAudioMs} ms` : '—'}`,
+                    `(d) Total until first audio plays: ${typeof practiceTimings.totalMs === 'number' ? `${practiceTimings.totalMs} ms` : '—'}`,
+                  ].join('\n');
+                  const finishCopy = () => {
+                    setTimingsCopied(true);
+                    window.setTimeout(() => setTimingsCopied(false), 1800);
+                  };
+                  if (navigator.clipboard?.writeText) {
+                    void navigator.clipboard.writeText(lines).then(finishCopy).catch(() => {
+                      const ta = document.createElement('textarea');
+                      ta.value = lines;
+                      ta.style.position = 'fixed';
+                      ta.style.opacity = '0';
+                      document.body.appendChild(ta);
+                      ta.select();
+                      try {
+                        document.execCommand('copy');
+                        finishCopy();
+                      } finally {
+                        document.body.removeChild(ta);
+                      }
+                    });
+                  } else {
+                    const ta = document.createElement('textarea');
+                    ta.value = lines;
+                    ta.style.position = 'fixed';
+                    ta.style.opacity = '0';
+                    document.body.appendChild(ta);
+                    ta.select();
+                    try {
+                      document.execCommand('copy');
+                      finishCopy();
+                    } finally {
+                      document.body.removeChild(ta);
+                    }
+                  }
+                }}
+                className="min-h-[32px] px-2.5 py-1 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-medium text-slate-700 inline-flex items-center gap-1.5 transition-colors"
+              >
+                {timingsCopied ? (
+                  <>
+                    <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                    <span>Copied</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy className="w-3.5 h-3.5 shrink-0" />
+                    <span>Copy</span>
+                  </>
+                )}
+              </button>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-xs font-mono tabular-nums text-slate-600">
+              <p>
+                (a) Groq transcription:{' '}
+                {typeof practiceTimings.transcriptionMs === 'number'
+                  ? `${practiceTimings.transcriptionMs} ms`
+                  : '...'}
+              </p>
+              <p>
+                (b) Groq correction:{' '}
+                {typeof practiceTimings.correctionMs === 'number'
+                  ? `${practiceTimings.correctionMs} ms`
+                  : '...'}
+              </p>
+              <p>
+                (c) Kokoro first audio:{' '}
+                {typeof practiceTimings.firstAudioMs === 'number'
+                  ? `${practiceTimings.firstAudioMs} ms`
+                  : '...'}
+              </p>
+              <p>
+                (d) Total until first audio plays:{' '}
+                {typeof practiceTimings.totalMs === 'number'
+                  ? `${practiceTimings.totalMs} ms`
+                  : '...'}
+              </p>
+            </div>
           </section>
         )}
           </>

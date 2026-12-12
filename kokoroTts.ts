@@ -260,14 +260,14 @@ export async function synthesizeWithKokoroTts(options: {
   let mimeType = 'audio/wav';
 
   const voiceSpaceBusy = spaceInFlightCount.get(KOKORO_CPU_VOICE_SPACE) ?? 0;
-  const preferLocalFirst = voiceSpaceBusy >= 2 && localInFlightCount === 0;
+  const preferLocalFirst = voiceSpaceBusy >= 3 && localInFlightCount === 0;
 
   const tryRemoteVoiceSpace = async (): Promise<{ buffer: Buffer; mimeType: string }> => {
     const remaining = deadlineMs - Date.now();
     if (remaining < 1500) {
       throw new Error('Budget de temps Kokoro distant épuisé.');
     }
-    const capMs = Math.min(remaining, 6000);
+    const capMs = Math.min(remaining, 14000);
     const url = await predictOnSpace(
       KOKORO_CPU_VOICE_SPACE,
       '/text_to_speech',
@@ -277,7 +277,7 @@ export async function synthesizeWithKokoroTts(options: {
       },
       capMs
     );
-    const dlCapMs = Math.min(Math.max(1500, deadlineMs - Date.now()), 4000);
+    const dlCapMs = Math.min(Math.max(2000, deadlineMs - Date.now()), 6000);
     return downloadAudioFromUrl(url, dlCapMs);
   };
 
@@ -330,7 +330,12 @@ export async function synthesizeWithKokoroTts(options: {
 }
 
 setTimeout(() => {
-  void getSpaceClient(KOKORO_CPU_VOICE_SPACE).catch(() => {
+  void synthesizeWithKokoroTts({
+    text: 'Hi.',
+    speaker: DEFAULT_DEEPGRAM_SPEAKER,
+    speed: 0.94,
+    timeoutMs: 25000,
+  }).catch(() => {
     // Ignore background pre-warm error; lazy connect retries on demand
   });
 
