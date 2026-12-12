@@ -1706,7 +1706,19 @@ export default function App() {
     } catch (err) {
       const code = typeof err === 'object' && err && 'code' in err ? String((err as { code?: string }).code) : '';
       if (code !== 'auth/popup-closed-by-user' && code !== 'auth/cancelled-popup-request') {
-        const msg = 'Connexion Google impossible pour le moment.';
+        const host = typeof window !== 'undefined' ? window.location.hostname : '';
+        let msg = code
+          ? `Connexion Google impossible pour le moment (${code}).`
+          : 'Connexion Google impossible pour le moment.';
+        if (code === 'auth/unauthorized-domain') {
+          msg = `Domaine non autorisé dans Firebase (${host || 'aperçu'}). Ajoutez ce domaine dans Firebase Console → Authentication → Settings → Authorized domains.`;
+        } else if (code === 'auth/popup-blocked') {
+          msg = 'La fenêtre Google a été bloquée par le navigateur. Autorisez les pop-ups pour ce site puis réessayez.';
+        } else if (code === 'auth/operation-not-allowed') {
+          msg = 'La connexion Google n’est pas activée dans Firebase Console (Authentication → Sign-in method → Google).';
+        } else if (code === 'auth/network-request-failed') {
+          msg = 'Erreur réseau lors de la connexion Google. Vérifiez votre connexion puis réessayez.';
+        }
         setAuthError(msg);
         setError(msg);
       }

@@ -218,22 +218,14 @@ function splitScriptIntoSentenceTexts(script: string): string[] {
 }
 
 function mapSpeakerToEdgeFallbackVoice(speaker: DeepgramCoachSpeaker): EdgeVoiceId {
-  if (
-    speaker === 'aura-2-thalia-en' ||
-    speaker === 'aura-2-andromeda-en' ||
-    speaker === 'aura-2-asteria-en'
-  ) {
+  if (speaker === 'aura-2-andromeda-en') {
     return 'en-US-AvaMultilingualNeural';
   }
   return 'en-US-AndrewMultilingualNeural';
 }
 
 function mapSpeakerToGeminiVoice(speaker: DeepgramCoachSpeaker): 'Kore' | 'Puck' {
-  if (
-    speaker === 'aura-2-thalia-en' ||
-    speaker === 'aura-2-andromeda-en' ||
-    speaker === 'aura-2-asteria-en'
-  ) {
+  if (speaker === 'aura-2-andromeda-en') {
     return 'Kore';
   }
   return 'Puck';
