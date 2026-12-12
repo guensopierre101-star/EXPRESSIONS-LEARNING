@@ -356,7 +356,7 @@ export async function loadCloudPracticeHistory(uid: string): Promise<PracticeHis
         items.push({
           id: docSnap.id,
           expression: data.expression,
-          speaker: typeof data.speaker === 'string' ? data.speaker : 'aura-2-apollo-en',
+          speaker: typeof data.speaker === 'string' ? data.speaker : 'aura-2-andromeda-en',
           practiceCount:
             typeof data.practiceCount === 'number' && data.practiceCount >= 1
               ? Math.floor(data.practiceCount)
@@ -378,7 +378,7 @@ export async function recordCloudPractice(
   speaker: string
 ): Promise<void> {
   const cleanExpr = expression.trim().replace(/\s+/g, ' ').slice(0, 240);
-  const cleanSpeaker = speaker.trim().slice(0, 64) || 'aura-2-apollo-en';
+  const cleanSpeaker = speaker.trim().slice(0, 64) || 'aura-2-andromeda-en';
   if (!cleanExpr) return;
 
   const entryId = buildPracticeEntryId(cleanExpr);
@@ -447,7 +447,7 @@ export async function syncLocalHistoryToCloud(
     const batch = writeBatch(db);
     for (const item of missing) {
       const cleanExpr = item.expression.trim().replace(/\s+/g, ' ').slice(0, 240);
-      const cleanSpeaker = item.speaker.trim().slice(0, 64) || 'aura-2-apollo-en';
+      const cleanSpeaker = item.speaker.trim().slice(0, 64) || 'aura-2-andromeda-en';
       if (!cleanExpr) continue;
       const entryId = buildPracticeEntryId(cleanExpr);
       const ref = doc(db, 'users', uid, 'practiceHistory', entryId);

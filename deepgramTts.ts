@@ -1,50 +1,44 @@
 import { ALLOW_SERVER_KEYS, getRequestKey } from './userKeys.ts';
 
 export type DeepgramAura2Model =
-  | 'aura-2-thalia-en'
-  | 'aura-2-orion-en'
-  | 'aura-2-apollo-en'
   | 'aura-2-andromeda-en'
-  | 'aura-2-arcas-en'
-  | 'aura-2-asteria-en'
-  | 'aura-2-helena-en';
+  | 'aura-2-arcas-en';
 
 export type DeepgramCoachSpeaker =
-  | 'aura-2-thalia-en'
-  | 'aura-2-orion-en'
-  | 'aura-2-apollo-en'
   | 'aura-2-andromeda-en'
-  | 'aura-2-arcas-en'
-  | 'aura-2-asteria-en';
+  | 'aura-2-arcas-en';
 
-export const DEFAULT_DEEPGRAM_SPEAKER: DeepgramCoachSpeaker = 'aura-2-apollo-en';
+export const DEFAULT_DEEPGRAM_SPEAKER: DeepgramCoachSpeaker = 'aura-2-andromeda-en';
 
 const SPEAKER_TO_AURA2_MODEL: Record<string, DeepgramAura2Model> = {
-  'aura-2-thalia-en': 'aura-2-thalia-en',
-  'aura-2-orion-en': 'aura-2-orion-en',
-  'aura-2-apollo-en': 'aura-2-apollo-en',
   'aura-2-andromeda-en': 'aura-2-andromeda-en',
   'aura-2-arcas-en': 'aura-2-arcas-en',
-  'aura-2-asteria-en': 'aura-2-asteria-en',
-  'aura-2-helena-en': 'aura-2-helena-en',
-  Ryan: 'aura-2-apollo-en',
-  Vivian: 'aura-2-thalia-en',
+  af_bella: 'aura-2-andromeda-en',
+  am_onyx: 'aura-2-arcas-en',
+  'aura-2-thalia-en': 'aura-2-andromeda-en',
+  'aura-2-asteria-en': 'aura-2-andromeda-en',
+  'aura-2-apollo-en': 'aura-2-arcas-en',
+  'aura-2-orion-en': 'aura-2-arcas-en',
+  Ryan: 'aura-2-arcas-en',
+  Vivian: 'aura-2-andromeda-en',
   Serena: 'aura-2-andromeda-en',
 };
 
 const LEGACY_TO_SPEAKER: Record<string, DeepgramCoachSpeaker> = {
-  Ryan: 'aura-2-apollo-en',
-  Vivian: 'aura-2-thalia-en',
+  af_bella: 'aura-2-andromeda-en',
+  am_onyx: 'aura-2-arcas-en',
+  'aura-2-thalia-en': 'aura-2-andromeda-en',
+  'aura-2-asteria-en': 'aura-2-andromeda-en',
+  'aura-2-apollo-en': 'aura-2-arcas-en',
+  'aura-2-orion-en': 'aura-2-arcas-en',
+  Ryan: 'aura-2-arcas-en',
+  Vivian: 'aura-2-andromeda-en',
   Serena: 'aura-2-andromeda-en',
 };
 
 const ALLOWED_DEEPGRAM_SPEAKERS: ReadonlySet<string> = new Set([
-  'aura-2-thalia-en',
-  'aura-2-orion-en',
-  'aura-2-apollo-en',
   'aura-2-andromeda-en',
   'aura-2-arcas-en',
-  'aura-2-asteria-en',
 ]);
 
 const DEEPGRAM_SPEAK_URL = 'https://api.deepgram.com/v1/speak';
@@ -63,6 +57,102 @@ export function stripBracketedTags(text: string): string {
     .replace(/\[[^\]]*\]/g, ' ')
     .replace(/[*_`#]/g, '')
     .replace(/\s+([,.!?])/g, '$1')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
+const CLAUSE_BREAK_TIER1 = new Set([
+  'and',
+  'or',
+  'but',
+  'so',
+  'because',
+  'when',
+  'while',
+  'if',
+  'unless',
+  'until',
+  'where',
+  'which',
+  'who',
+  'before',
+  'after',
+  'during',
+  'without',
+  'instead',
+  'about',
+  'around',
+  'through',
+  'with',
+  'from',
+  'for',
+  'into',
+]);
+
+const CLAUSE_BREAK_TIER2 = new Set(['that', 'in', 'on', 'at']);
+
+function paceLongClause(clause: string): string {
+  const words = clause.trim().split(/\s+/).filter(Boolean);
+  if (words.length < 6) return clause.trim();
+
+  const mid = Math.floor(words.length / 2);
+  let bestIdx = -1;
+  let bestDist = Infinity;
+
+  for (let i = 3; i <= words.length - 2; i += 1) {
+    const clean = words[i].toLowerCase().replace(/[^a-z]/g, '');
+    if (CLAUSE_BREAK_TIER1.has(clean)) {
+      const dist = Math.abs(i - mid);
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestIdx = i;
+      }
+    }
+  }
+
+  if (bestIdx === -1 && words.length >= 7) {
+    for (let i = 3; i <= words.length - 2; i += 1) {
+      const clean = words[i].toLowerCase().replace(/[^a-z]/g, '');
+      if (CLAUSE_BREAK_TIER2.has(clean)) {
+        const dist = Math.abs(i - mid);
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestIdx = i;
+        }
+      }
+    }
+  }
+
+  if (bestIdx === -1 && words.length >= 8) {
+    bestIdx = mid;
+  }
+
+  if (bestIdx === -1) return clause.trim();
+
+  const left = paceLongClause(words.slice(0, bestIdx).join(' '));
+  const right = paceLongClause(words.slice(bestIdx).join(' '));
+  return `${left}, ${right}`;
+}
+
+export function prepareCalmCoachSpeechText(text: string): string {
+  const base = stripBracketedTags(text);
+  if (!base) return '';
+  const withLabelPauses = base
+    .replace(
+      /\b(Expression|Vocabulary Word|Simple Meaning|Imagine This|Story 1|Story 2|Real-Life Examples|Example 1|Example 2|Simple explanation|When to Use It|Remember|You said|Grammar fixes|A better way to say this is|Here is a better way for you to say it|Another easy example is)\s*:\s*/gi,
+      '$1... '
+    )
+    .replace(/:\s+/g, '... ')
+    .replace(/;\s+/g, '... ')
+    .replace(/\.{4,}/g, '...')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+
+  return withLabelPauses
+    .split(/(\.\.\.\s*|[,;:.!?]+\s*)/)
+    .map((part, idx) => (idx % 2 === 0 ? paceLongClause(part) : part))
+    .join('')
+    .replace(/,\s*,+/g, ',')
     .replace(/\s{2,}/g, ' ')
     .trim();
 }
@@ -114,7 +204,7 @@ export async function synthesizeWithDeepgramAura2(options: {
     throw new Error('Votre clé Deepgram n’est pas configurée (menu « Mes clés API »).');
   }
 
-  const cleanText = stripBracketedTags(options.text).slice(0, 1900);
+  const cleanText = prepareCalmCoachSpeechText(options.text).slice(0, 1900);
   if (!cleanText) {
     throw new Error('Texte vocal vide pour Deepgram Aura-2.');
   }
