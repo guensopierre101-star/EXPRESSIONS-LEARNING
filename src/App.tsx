@@ -224,9 +224,22 @@ function readSavedSpeaker(): CoachSpeakerId {
   return DEFAULT_SPEAKER;
 }
 
-function readLocalHistory(): PracticeHistoryItem[] {
+function getHistoryStorageKey(uid: string): string {
+  return `${HISTORY_STORAGE_KEY}_${uid}`;
+}
+
+function clearLegacySharedLocalHistory(): void {
   try {
-    const raw = window.localStorage.getItem(HISTORY_STORAGE_KEY);
+    window.localStorage.removeItem(HISTORY_STORAGE_KEY);
+  } catch {
+    // Ignore storage access errors
+  }
+}
+
+function readLocalHistory(uid: string | null | undefined): PracticeHistoryItem[] {
+  if (!uid) return [];
+  try {
+    const raw = window.localStorage.getItem(getHistoryStorageKey(uid));
     if (!raw) return [];
     const parsed = JSON.parse(raw) as unknown;
     if (!Array.isArray(parsed)) return [];
@@ -244,9 +257,13 @@ function readLocalHistory(): PracticeHistoryItem[] {
   }
 }
 
-function saveLocalHistory(items: PracticeHistoryItem[]): void {
+function saveLocalHistory(uid: string | null | undefined, items: PracticeHistoryItem[]): void {
+  if (!uid) return;
   try {
-    window.localStorage.setItem(HISTORY_STORAGE_KEY, JSON.stringify(items.slice(0, MAX_HISTORY_ITEMS)));
+    window.localStorage.setItem(
+      getHistoryStorageKey(uid),
+      JSON.stringify(items.slice(0, MAX_HISTORY_ITEMS))
+    );
   } catch {
     // Ignore storage write errors
   }
@@ -577,7 +594,7 @@ export default function App() {
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
 
-  const [historyItems, setHistoryItems] = useState<PracticeHistoryItem[]>(() => readLocalHistory());
+  const [historyItems, setHistoryItems] = useState<PracticeHistoryItem[]>([]);
   const [showHistory, setShowHistory] = useState(true);
   const [authReady, setAuthReady] = useState(false);
   const [authUser, setAuthUser] = useState<User | null>(null);
@@ -674,6 +691,7 @@ export default function App() {
   const isAccessApproved = Boolean(authUser && (isAdmin || accessStatus === 'approved'));
 
   useEffect(() => {
+    clearLegacySharedLocalHistory();
     let active = true;
     let unsubscribeAccess: (() => void) | null = null;
 
@@ -694,9 +712,16 @@ export default function App() {
         setAccessLoading(false);
         setAdminOpen(false);
         setAccessRequests([]);
-        setHistoryItems(readLocalHistory());
+        setHistoryItems([]);
+        setLoadedExpression(null);
+        setSentences([]);
+        sentencesRef.current = [];
+        setFullAudioBase64(null);
+        setLoadedStudentTranscript(null);
         return;
       }
+
+      setHistoryItems(readLocalHistory(user.uid));
 
       if (!user.emailVerified) {
         setAccessStatus('rejected');
@@ -750,18 +775,20 @@ export default function App() {
   useEffect(() => {
     if (!authUser || !isAccessApproved) return;
     let active = true;
+    const uid = authUser.uid;
     void (async () => {
       try {
-        const localItems = readLocalHistory();
+        clearLegacySharedLocalHistory();
+        const localItems = readLocalHistory(uid);
         if (localItems.length > 0) {
-          await syncLocalHistoryToCloud(authUser.uid, localItems);
+          await syncLocalHistoryToCloud(uid, localItems);
         }
-        const cloudItems = await loadCloudPracticeHistory(authUser.uid);
+        const cloudItems = await loadCloudPracticeHistory(uid);
         if (!active) return;
         setHistoryItems(cloudItems);
-        saveLocalHistory(cloudItems);
+        saveLocalHistory(uid, cloudItems);
       } catch {
-        // Keep local history visible if cloud sync hits a transient error
+        // Keep user-scoped local history visible if cloud sync hits a transient error
       }
     })();
     return () => {
@@ -1146,6 +1173,7 @@ export default function App() {
 
   const recordPracticeEntry = useCallback(
     (expr: string, usedSpeaker: CoachSpeakerId) => {
+      const uid = authUser?.uid;
       const entryId = buildPracticeEntryId(expr);
       const nowMs = Date.now();
       setHistoryItems((prev) => {
@@ -1161,12 +1189,12 @@ export default function App() {
           0,
           MAX_HISTORY_ITEMS
         );
-        saveLocalHistory(next);
+        saveLocalHistory(uid, next);
         return next;
       });
-      if (authUser) {
-        void recordCloudPractice(authUser.uid, expr, usedSpeaker).catch(() => {
-          // Non-blocking sync; local history already persisted
+      if (uid) {
+        void recordCloudPractice(uid, expr, usedSpeaker).catch(() => {
+          // Non-blocking sync; user-scoped local history already persisted
         });
       }
     },
@@ -1707,24 +1735,26 @@ export default function App() {
   };
 
   const handleDeleteHistoryItem = (entryId: string) => {
+    const uid = authUser?.uid;
     setHistoryItems((prev) => {
       const next = prev.filter((item) => item.id !== entryId);
-      saveLocalHistory(next);
+      saveLocalHistory(uid, next);
       return next;
     });
-    if (authUser) {
-      void deleteCloudPracticeEntry(authUser.uid, entryId).catch(() => {
+    if (uid) {
+      void deleteCloudPracticeEntry(uid, entryId).catch(() => {
         // Ignore non-blocking cloud delete failure
       });
     }
   };
 
   const handleClearHistory = () => {
+    const uid = authUser?.uid;
     const ids = historyItems.map((item) => item.id);
     setHistoryItems([]);
-    saveLocalHistory([]);
-    if (authUser && ids.length > 0) {
-      void clearCloudPracticeHistory(authUser.uid, ids).catch(() => {
+    saveLocalHistory(uid, []);
+    if (uid && ids.length > 0) {
+      void clearCloudPracticeHistory(uid, ids).catch(() => {
         // Ignore non-blocking cloud clear failure
       });
     }
