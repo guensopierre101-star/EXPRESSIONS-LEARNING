@@ -3,22 +3,51 @@ import WebSocket from 'ws';
 
 export type EdgeVoiceId =
   | 'en-US-JennyNeural'
-  | 'en-US-AndrewMultilingualNeural'
+  | 'en-US-AriaNeural'
+  | 'en-US-AvaNeural'
+  | 'en-US-EmmaNeural'
+  | 'en-US-MichelleNeural'
   | 'en-US-AvaMultilingualNeural'
-  | 'en-GB-SoniaNeural';
-
-type InternalEdgeVoiceId =
-  | EdgeVoiceId
+  | 'en-US-EmmaMultilingualNeural'
+  | 'en-GB-SoniaNeural'
+  | 'en-GB-LibbyNeural'
+  | 'en-AU-NatashaNeural'
+  | 'en-US-GuyNeural'
   | 'en-US-AndrewNeural'
-  | 'en-US-AvaNeural';
+  | 'en-US-BrianNeural'
+  | 'en-US-ChristopherNeural'
+  | 'en-US-EricNeural'
+  | 'en-US-RogerNeural'
+  | 'en-US-SteffanNeural'
+  | 'en-US-AndrewMultilingualNeural'
+  | 'en-US-BrianMultilingualNeural'
+  | 'en-GB-RyanNeural'
+  | 'en-GB-ThomasNeural';
 
-export const DEFAULT_EDGE_VOICE: EdgeVoiceId = 'en-US-AndrewMultilingualNeural';
+export const DEFAULT_EDGE_VOICE: EdgeVoiceId = 'en-US-JennyNeural';
 
-export const ALLOWED_EDGE_VOICES: ReadonlySet<EdgeVoiceId> = new Set([
+export const ALLOWED_EDGE_VOICES: ReadonlySet<EdgeVoiceId> = new Set<EdgeVoiceId>([
   'en-US-JennyNeural',
-  'en-US-AndrewMultilingualNeural',
+  'en-US-AriaNeural',
+  'en-US-AvaNeural',
+  'en-US-EmmaNeural',
+  'en-US-MichelleNeural',
   'en-US-AvaMultilingualNeural',
+  'en-US-EmmaMultilingualNeural',
   'en-GB-SoniaNeural',
+  'en-GB-LibbyNeural',
+  'en-AU-NatashaNeural',
+  'en-US-GuyNeural',
+  'en-US-AndrewNeural',
+  'en-US-BrianNeural',
+  'en-US-ChristopherNeural',
+  'en-US-EricNeural',
+  'en-US-RogerNeural',
+  'en-US-SteffanNeural',
+  'en-US-AndrewMultilingualNeural',
+  'en-US-BrianMultilingualNeural',
+  'en-GB-RyanNeural',
+  'en-GB-ThomasNeural',
 ]);
 
 export interface EdgeSentenceAudio {
@@ -336,7 +365,7 @@ function formatEdgeTimestamp(): string {
   return `${day} ${month} ${dd} ${yyyy} ${hh}:${mm}:${ss} GMT+0000 (Coordinated Universal Time)`;
 }
 
-function toCanonicalEdgeVoiceName(voice: InternalEdgeVoiceId): string {
+function toCanonicalEdgeVoiceName(voice: EdgeVoiceId): string {
   const match = /^([a-z]{2,})-([A-Z]{2,})-(.+Neural)$/.exec(voice);
   if (!match) return voice;
   const [, lang, region, name] = match;
@@ -357,7 +386,7 @@ function sanitizeEdgeRate(rate?: string): string {
 
 function synthesizeOnceWithBoundaries(
   text: string,
-  voice: InternalEdgeVoiceId,
+  voice: EdgeVoiceId,
   timeoutMs = 25000,
   rate = '+0%'
 ): Promise<RawEdgeSynthesis> {
@@ -538,31 +567,13 @@ function synthesizeOnceWithBoundaries(
 
 function getVoiceAttemptSequence(
   preferred: EdgeVoiceId
-): Array<{ voice: InternalEdgeVoiceId; timeoutMs: number }> {
-  switch (preferred) {
-    case 'en-US-JennyNeural':
-      return [
-        { voice: 'en-US-JennyNeural', timeoutMs: 10000 },
-        { voice: 'en-US-JennyNeural', timeoutMs: 20000 },
-      ];
-    case 'en-US-AndrewMultilingualNeural':
-      return [
-        { voice: 'en-US-AndrewMultilingualNeural', timeoutMs: 8500 },
-        { voice: 'en-US-AndrewNeural', timeoutMs: 18000 },
-        { voice: 'en-US-AndrewNeural', timeoutMs: 20000 },
-      ];
-    case 'en-US-AvaMultilingualNeural':
-      return [
-        { voice: 'en-US-AvaMultilingualNeural', timeoutMs: 8500 },
-        { voice: 'en-US-AvaNeural', timeoutMs: 18000 },
-        { voice: 'en-US-AvaNeural', timeoutMs: 20000 },
-      ];
-    case 'en-GB-SoniaNeural':
-      return [
-        { voice: 'en-GB-SoniaNeural', timeoutMs: 15000 },
-        { voice: 'en-GB-SoniaNeural', timeoutMs: 20000 },
-      ];
-  }
+): Array<{ voice: EdgeVoiceId; timeoutMs: number }> {
+  // Les voix « Multilingual » retombent sur leur version simple si elles ne répondent pas.
+  const simple = preferred.replace('Multilingual', '') as EdgeVoiceId;
+  return [
+    { voice: preferred, timeoutMs: 10000 },
+    { voice: simple, timeoutMs: 20000 },
+  ];
 }
 
 async function synthesizeWithFallback(

@@ -511,7 +511,7 @@ const API_KEY_FIELDS: {
   {
     id: 'deepgram',
     label: 'Deepgram',
-    hint: 'Voix Aura-2 en 3e secours (après Kokoro et Edge).',
+    hint: 'Voix Aura-2 en 2e secours (après Edge).',
     url: 'https://console.deepgram.com',
     urlLabel: 'console.deepgram.com',
     required: false,
@@ -529,14 +529,44 @@ const API_KEY_FIELDS: {
 type BrainChoice = 'gemini' | 'groq' | 'nvidia';
 type VoiceChoice = 'kokoro' | 'edge-neural' | 'deepgram-aura-2';
 
+const EDGE_VOICE_OPTIONS: { id: string; name: string; tag: string }[] = [
+  { id: 'en-US-JennyNeural', name: 'Jenny', tag: 'Femme · Américain' },
+  { id: 'en-US-AriaNeural', name: 'Aria', tag: 'Femme · Américain' },
+  { id: 'en-US-AvaNeural', name: 'Ava', tag: 'Femme · Américain' },
+  { id: 'en-US-EmmaNeural', name: 'Emma', tag: 'Femme · Américain' },
+  { id: 'en-US-MichelleNeural', name: 'Michelle', tag: 'Femme · Américain' },
+  { id: 'en-US-AvaMultilingualNeural', name: 'Ava Multilingual', tag: 'Femme · Américain' },
+  { id: 'en-US-EmmaMultilingualNeural', name: 'Emma Multilingual', tag: 'Femme · Américain' },
+  { id: 'en-GB-SoniaNeural', name: 'Sonia', tag: 'Femme · Britannique' },
+  { id: 'en-GB-LibbyNeural', name: 'Libby', tag: 'Femme · Britannique' },
+  { id: 'en-AU-NatashaNeural', name: 'Natasha', tag: 'Femme · Australien' },
+  { id: 'en-US-GuyNeural', name: 'Guy', tag: 'Homme · Américain' },
+  { id: 'en-US-AndrewNeural', name: 'Andrew', tag: 'Homme · Américain' },
+  { id: 'en-US-BrianNeural', name: 'Brian', tag: 'Homme · Américain' },
+  { id: 'en-US-ChristopherNeural', name: 'Christopher', tag: 'Homme · Américain' },
+  { id: 'en-US-EricNeural', name: 'Eric', tag: 'Homme · Américain' },
+  { id: 'en-US-RogerNeural', name: 'Roger', tag: 'Homme · Américain' },
+  { id: 'en-US-SteffanNeural', name: 'Steffan', tag: 'Homme · Américain' },
+  { id: 'en-US-AndrewMultilingualNeural', name: 'Andrew Multilingual', tag: 'Homme · Américain' },
+  { id: 'en-US-BrianMultilingualNeural', name: 'Brian Multilingual', tag: 'Homme · Américain' },
+  { id: 'en-GB-RyanNeural', name: 'Ryan', tag: 'Homme · Britannique' },
+  { id: 'en-GB-ThomasNeural', name: 'Thomas', tag: 'Homme · Britannique' },
+];
+
 interface EnginePrefs {
+  edgeVoice: string;
   auto: boolean;
   brain: BrainChoice;
   voice: VoiceChoice;
 }
 
 const ENGINE_PREFS_STORAGE_KEY = 'expression_coach_engines';
-const DEFAULT_ENGINE_PREFS: EnginePrefs = { auto: true, brain: 'gemini', voice: 'kokoro' };
+const DEFAULT_ENGINE_PREFS: EnginePrefs = {
+  auto: true,
+  brain: 'gemini',
+  voice: 'edge-neural',
+  edgeVoice: 'en-US-JennyNeural',
+};
 
 const BRAIN_OPTIONS: { id: BrainChoice; name: string; hint: string; key: ApiKeyService }[] = [
   { id: 'gemini', name: 'Gemini', hint: 'Principal · Précis', key: 'gemini' },
@@ -545,9 +575,9 @@ const BRAIN_OPTIONS: { id: BrainChoice; name: string; hint: string; key: ApiKeyS
 ];
 
 const VOICE_OPTIONS: { id: VoiceChoice; name: string; hint: string; key: ApiKeyService | null }[] = [
-  { id: 'kokoro', name: 'Kokoro', hint: 'Principal · Gratuit', key: null },
-  { id: 'edge-neural', name: 'Edge Neural', hint: 'Secours gratuit', key: null },
-  { id: 'deepgram-aura-2', name: 'Deepgram Aura-2', hint: '3e secours naturel', key: 'deepgram' },
+  { id: 'kokoro', name: 'Kokoro', hint: 'Dernier secours', key: null },
+  { id: 'edge-neural', name: 'Edge Neural', hint: 'Principal · Gratuit', key: null },
+  { id: 'deepgram-aura-2', name: 'Deepgram Aura-2', hint: '2e secours', key: 'deepgram' },
 ];
 
 function readEnginePrefs(): EnginePrefs {
@@ -557,6 +587,9 @@ function readEnginePrefs(): EnginePrefs {
     const parsed = JSON.parse(raw) as Partial<EnginePrefs>;
     return {
       auto: parsed.auto !== false,
+      edgeVoice: EDGE_VOICE_OPTIONS.some((o) => o.id === parsed.edgeVoice)
+        ? (parsed.edgeVoice as string)
+        : DEFAULT_ENGINE_PREFS.edgeVoice,
       brain: BRAIN_OPTIONS.some((o) => o.id === parsed.brain)
         ? (parsed.brain as BrainChoice)
         : DEFAULT_ENGINE_PREFS.brain,
@@ -574,6 +607,7 @@ function buildRequestHeaders(keys: UserApiKeys, prefs: EnginePrefs): Record<stri
     ...buildKeyHeaders(keys),
     'x-brain-engine': prefs.auto ? 'auto' : prefs.brain,
     'x-voice-engine': prefs.auto ? 'auto' : prefs.voice,
+    'x-edge-voice': prefs.edgeVoice,
   };
 }
 
@@ -886,6 +920,10 @@ export default function App() {
     lessonCacheRef.current.clear();
     sentenceCacheRef.current.clear();
     inFlightSentenceRef.current.clear();
+    // L'audio déjà attaché aux phrases affichées doit être régénéré avec la nouvelle voix.
+    const stale = sentencesRef.current.map((s) => ({ ...s, cachedSpeaker: undefined }));
+    sentencesRef.current = stale;
+    setSentences(stale);
   };
 
   const handleTestKey = async (service: ApiKeyService) => {
@@ -2627,6 +2665,27 @@ export default function App() {
               </p>
             </div>
 
+            {(enginePrefs.auto || enginePrefs.voice === 'edge-neural') && (
+              <div className="space-y-2">
+                <label htmlFor="edge-voice-select" className="block text-xs font-medium text-slate-700">
+                  Voix Edge
+                </label>
+                <select
+                  id="edge-voice-select"
+                  disabled={isLoading}
+                  value={enginePrefs.edgeVoice}
+                  onChange={(e) => updateEnginePrefs({ edgeVoice: e.target.value })}
+                  className="w-full min-h-[46px] rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-sm font-medium text-slate-900 focus:bg-white focus:border-blue-600 focus:outline-none disabled:opacity-50"
+                >
+                  {EDGE_VOICE_OPTIONS.map((opt) => (
+                    <option key={opt.id} value={opt.id}>
+                      {opt.name} — {opt.tag}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
             <div className="space-y-3 border-t border-slate-100 pt-4">
               <div className="flex items-center justify-between gap-3">
                 <div className="min-w-0">
@@ -2635,7 +2694,7 @@ export default function App() {
                   </h3>
                   <p className="text-[11px] text-slate-500 leading-relaxed">
                     {enginePrefs.auto
-                      ? 'Automatique : Gemini → Groq pour le cerveau ; Kokoro → Edge → Deepgram pour la voix.'
+                      ? 'Automatique : Gemini → Groq pour le cerveau ; Edge → Deepgram → Kokoro pour la voix.'
                       : 'Manuel : seuls les moteurs choisis ci-dessous sont utilisés.'}
                   </p>
                 </div>
@@ -3009,7 +3068,10 @@ export default function App() {
             <div className="min-w-0 space-y-1">
               <h2 className="text-xs font-medium text-slate-500 truncate">
                 {loadedSessionType === 'correction' ? 'Correction · ' : ''}
-                {loadedSpeakerOption.name} ({formatVoiceEngineLabel(loadedEngine)}) · {formatPlaybackRate(playbackRate)}
+                {loadedEngine === 'edge-neural'
+                  ? EDGE_VOICE_OPTIONS.find((o) => o.id === enginePrefs.edgeVoice)?.name
+                  : loadedSpeakerOption.name}{' '}
+                ({formatVoiceEngineLabel(loadedEngine)}) · {formatPlaybackRate(playbackRate)}
               </h2>
               {loadedExpression && (
                 <p className="font-display text-lg sm:text-xl font-semibold text-slate-900 leading-snug break-words">

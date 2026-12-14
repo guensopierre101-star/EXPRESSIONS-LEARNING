@@ -1,5 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { NextFunction, Request, Response } from 'express';
+import { ALLOWED_EDGE_VOICES, DEFAULT_EDGE_VOICE } from './edgeTts.ts';
+import type { EdgeVoiceId } from './edgeTts.ts';
 
 export type ApiKeyService = 'gemini' | 'groq' | 'deepgram' | 'nvidia';
 export type RequestApiKeys = Partial<Record<ApiKeyService, string>>;
@@ -16,6 +18,7 @@ interface RequestContext {
   keys: RequestApiKeys;
   brain: BrainEngine;
   voice: VoiceEngineChoice;
+  edgeVoice: EdgeVoiceId;
 }
 
 const BRAIN_VALUES: readonly BrainEngine[] = ['auto', 'groq', 'gemini', 'nvidia'];
@@ -84,7 +87,11 @@ export function withUserKeys(req: Request, _res: Response, next: NextFunction): 
   const brain = brainValue && BRAIN_VALUES.includes(brainValue) ? brainValue : 'auto';
   const voice = voiceValue && VOICE_VALUES.includes(voiceValue) ? voiceValue : 'auto';
 
-  store.run({ keys, brain, voice }, () => next());
+  const edgeRaw = req.headers['x-edge-voice'];
+  const edgeValue = (Array.isArray(edgeRaw) ? edgeRaw[0] : edgeRaw) as EdgeVoiceId | undefined;
+  const edgeVoice = edgeValue && ALLOWED_EDGE_VOICES.has(edgeValue) ? edgeValue : DEFAULT_EDGE_VOICE;
+
+  store.run({ keys, brain, voice, edgeVoice }, () => next());
 }
 
 export function getRequestKey(service: ApiKeyService): string | null {
@@ -97,6 +104,10 @@ export function getPreferredBrain(): BrainEngine {
 
 export function getPreferredVoice(): VoiceEngineChoice {
   return store.getStore()?.voice ?? 'auto';
+}
+
+export function getPreferredEdgeVoice(): EdgeVoiceId {
+  return store.getStore()?.edgeVoice ?? DEFAULT_EDGE_VOICE;
 }
 
 /** Vrai si ce moteur « Cerveau » peut être utilisé (mode auto = tous ; mode manuel = seulement celui choisi). */

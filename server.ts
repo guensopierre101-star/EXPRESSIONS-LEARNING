@@ -10,7 +10,6 @@ import {
   synthesizeEdgeCoachLesson,
   synthesizeEdgeSpeech,
 } from './edgeTts.ts';
-import type { EdgeVoiceId } from './edgeTts.ts';
 import {
   resolveDeepgramSpeaker,
   stripBracketedTags,
@@ -23,6 +22,7 @@ import {
   brainAllows,
   getPreferredBrain,
   getPreferredVoice,
+  getPreferredEdgeVoice,
   getRequestKey,
   sanitizeUserKey,
   withUserKeys,
@@ -210,10 +210,6 @@ function splitScriptIntoSentenceTexts(script: string): string[] {
     .split(/(?<!\b\d)(?<=[.!?])\s+/)
     .map((s) => s.trim())
     .filter((s) => s.length > 1);
-}
-
-function mapSpeakerToEdgeFallbackVoice(_speaker: DeepgramCoachSpeaker): EdgeVoiceId {
-  return 'en-US-JennyNeural';
 }
 
 const ORAL_COACH_SYSTEM_PROMPT = `You are a very patient, friendly, and professional English Expression and vocabulary Coach.
@@ -1275,7 +1271,7 @@ async function startServer() {
       }
     }
 
-    const cacheKey = `${speaker}::${getPreferredVoice()}::${scriptKey}`;
+    const cacheKey = `${speaker}::${getPreferredVoice()}::${getPreferredEdgeVoice()}::${scriptKey}`;
     const cached = coachAudioCache.get(cacheKey);
     if (cached) {
       res.setHeader('Cache-Control', 'no-store');
@@ -1314,7 +1310,7 @@ async function startServer() {
               sentences: sentenceTexts.map((text) => ({ text })),
             };
           } else if (engine === 'edge-neural') {
-            const edgeVoice = mapSpeakerToEdgeFallbackVoice(speaker);
+            const edgeVoice = getPreferredEdgeVoice();
             const edgeSentences = await synthesizeEdgeCoachLesson(script, edgeVoice, '+0%');
             if (edgeSentences.length === 0) {
               throw new Error('Aucun flux audio retourné par le moteur vocal Edge.');
@@ -1377,7 +1373,7 @@ async function startServer() {
         ? Math.max(0.5, Math.min(2.0, Number(rawSpeed.toFixed(2))))
         : 0.94;
     const warmupOnly = req.body?.warmup === true;
-    const ttsCacheKey = `${getPreferredVoice()}::${speaker}::${speed.toFixed(2)}::${cleaned}`;
+    const ttsCacheKey = `${getPreferredVoice()}::${getPreferredEdgeVoice()}::${speaker}::${speed.toFixed(2)}::${cleaned}`;
 
     const cachedTts = ttsAudioCache.get(ttsCacheKey);
     if (cachedTts) {
@@ -1411,7 +1407,7 @@ async function startServer() {
                 };
               }
               if (engine === 'edge-neural') {
-                const edgeVoice = mapSpeakerToEdgeFallbackVoice(speaker);
+                const edgeVoice = getPreferredEdgeVoice();
                 const { audioBase64, mimeType } = await synthesizeEdgeSpeech(cleaned, edgeVoice, '+0%');
                 return {
                   audioBase64,
