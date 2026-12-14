@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto';
 import WebSocket from 'ws';
 
 export type EdgeVoiceId =
+  | 'en-US-JennyNeural'
   | 'en-US-AndrewMultilingualNeural'
   | 'en-US-AvaMultilingualNeural'
   | 'en-GB-SoniaNeural';
@@ -14,6 +15,7 @@ type InternalEdgeVoiceId =
 export const DEFAULT_EDGE_VOICE: EdgeVoiceId = 'en-US-AndrewMultilingualNeural';
 
 export const ALLOWED_EDGE_VOICES: ReadonlySet<EdgeVoiceId> = new Set([
+  'en-US-JennyNeural',
   'en-US-AndrewMultilingualNeural',
   'en-US-AvaMultilingualNeural',
   'en-GB-SoniaNeural',
@@ -538,6 +540,11 @@ function getVoiceAttemptSequence(
   preferred: EdgeVoiceId
 ): Array<{ voice: InternalEdgeVoiceId; timeoutMs: number }> {
   switch (preferred) {
+    case 'en-US-JennyNeural':
+      return [
+        { voice: 'en-US-JennyNeural', timeoutMs: 10000 },
+        { voice: 'en-US-JennyNeural', timeoutMs: 20000 },
+      ];
     case 'en-US-AndrewMultilingualNeural':
       return [
         { voice: 'en-US-AndrewMultilingualNeural', timeoutMs: 8500 },

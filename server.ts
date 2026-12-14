@@ -165,7 +165,7 @@ function manualBrainHint(): string | null {
 function getVoiceOrder(): CoachVoiceEngine[] {
   const pref = getPreferredVoice();
   return pref === 'auto'
-    ? ['kokoro', 'edge-neural', 'deepgram-aura-2']
+    ? ['edge-neural', 'deepgram-aura-2', 'kokoro']
     : [pref];
 }
 
@@ -212,11 +212,8 @@ function splitScriptIntoSentenceTexts(script: string): string[] {
     .filter((s) => s.length > 1);
 }
 
-function mapSpeakerToEdgeFallbackVoice(speaker: DeepgramCoachSpeaker): EdgeVoiceId {
-  if (speaker === 'aura-2-andromeda-en') {
-    return 'en-US-AvaMultilingualNeural';
-  }
-  return 'en-US-AndrewMultilingualNeural';
+function mapSpeakerToEdgeFallbackVoice(_speaker: DeepgramCoachSpeaker): EdgeVoiceId {
+  return 'en-US-JennyNeural';
 }
 
 const ORAL_COACH_SYSTEM_PROMPT = `You are a very patient, friendly, and professional English Expression and vocabulary Coach.
