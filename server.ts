@@ -195,7 +195,7 @@ const MAX_WORDS_WITHOUT_PAUSE = 5;
 function canPauseBefore(words: string[], at: number, set: Set<string>): boolean {
   const word = words[at].toLowerCase();
   const previous = words[at - 1].toLowerCase();
-  if (!set.has(word) || DETERMINERS.has(previous) || previous === 'of' || previous === 'all') return false;
+  if (!set.has(word) || DETERMINERS.has(previous) || previous === 'of' || previous === 'all' || /^(is|are|am|was|were|be)$/.test(previous)) return false;
   if (word !== 'to') return true;
   const next = (words[at + 1] || '').toLowerCase();
   return !NO_PAUSE_BEFORE_TO.has(previous) && !NOT_A_VERB_AFTER_TO.has(next);
@@ -360,6 +360,13 @@ If any answer is NO, replace the example before writing your answer.
 5) Do not sacrifice correctness for simplicity:
 - Simple English must still be natural, grammatically correct, and accurate.
 - Your priority order is: 1. Correct meaning. 2. Natural real-life examples. 3. Very simple explanations. 4. Easy understanding for beginners.
+
+6B. VERY EASY WORDS ONLY (CRITICAL)
+- In the meaning, the situation, the simple explanations, and "When to Use It", use only words a young child knows.
+- Never use: lift, object, surface, remove, situation, purpose, require, obtain, locate, appear, attempt, indicate.
+- Say instead: "take up" (not lift), "thing" (not object), "floor or table" (not surface), "take off" (not remove).
+- Example: WRONG: "Use this expression when you want someone to lift an object that is on a surface." CORRECT: "Say this when you want someone to take a thing up from the floor or table."
+- Before answering, read every sentence again and change each hard word to an easy one. The target word or expression itself stays as it is.
 
 7. SPECIAL RULE: NEVER CONFUSE THE LITERAL MEANING WITH THE IDIOMATIC MEANING
 Many English expressions have a literal meaning and a different real meaning.
