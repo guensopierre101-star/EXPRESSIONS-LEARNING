@@ -190,7 +190,7 @@ const NOT_A_VERB_AFTER_TO = new Set(['the', 'a', 'an', 'my', 'your', 'his', 'her
 const WEAK_PAUSE_WORDS = new Set(['that', 'where', 'for', 'with', 'from', 'by', 'about', 'into', 'like', 'than', 'in', 'on', 'at', 'during', 'through', 'as']);
 /** Dernier choix : respirer avant un groupe nominal. */
 const DETERMINERS = new Set(['the', 'a', 'an', 'my', 'your', 'his', 'her', 'their', 'our', 'this', 'these', 'those', 'some', 'every']);
-const MAX_WORDS_WITHOUT_PAUSE = 5;
+const MAX_WORDS_WITHOUT_PAUSE = 8;
 
 function canPauseBefore(words: string[], at: number, set: Set<string>): boolean {
   const word = words[at].toLowerCase();
@@ -221,7 +221,7 @@ function splitLongGroup(words: string[]): string[] {
 }
 
 /**
- * Ajoute des virgules dans les passages de plus de 5 mots sans ponctuation,
+ * Ajoute des virgules dans les passages de plus de 8 mots sans ponctuation,
  * pour que la voix respire. Aucun mot n'est modifié.
  */
 function addBreathingPauses(script: string): string {
@@ -257,7 +257,7 @@ function normalizeCoachScript(raw: string): string {
     .replace(/^["']|["']$/g, '')
     .trim();
 
-  return sanitizeText(addBreathingPauses(cleaned), 1800);
+  return sanitizeText(addBreathingPauses(cleaned), 3000);
 }
 
 function splitScriptIntoSentenceTexts(script: string): string[] {
@@ -330,7 +330,7 @@ When to Use It: Use this word when you want to say you feel thankful for someone
 - If you use a word that may be difficult, explain it using easier words.
 - Never assume the learner already understands the expression.
 - Never repeat the same explanation in different words just to make it longer.
-- Do not overwhelm the learner with too much information.
+- Give every detail the learner needs, always with easy words.
 
 5. YOUR TEACHING PHILOSOPHY
 - Your goal is NOT to sound academic or intelligent.
@@ -361,12 +361,21 @@ If any answer is NO, replace the example before writing your answer.
 - Simple English must still be natural, grammatically correct, and accurate.
 - Your priority order is: 1. Correct meaning. 2. Natural real-life examples. 3. Very simple explanations. 4. Easy understanding for beginners.
 
-6B. VERY EASY WORDS ONLY (CRITICAL)
-- In the meaning, the situation, the simple explanations, and "When to Use It", use only words a young child knows.
-- Never use: lift, object, surface, remove, situation, purpose, require, obtain, locate, appear, attempt, indicate.
-- Say instead: "take up" (not lift), "thing" (not object), "floor or table" (not surface), "take off" (not remove).
-- Example: WRONG: "Use this expression when you want someone to lift an object that is on a surface." CORRECT: "Say this when you want someone to take a thing up from the floor or table."
-- Before answering, read every sentence again and change each hard word to an easy one. The target word or expression itself stays as it is.
+6B. VERY SIMPLE ENGLISH EXPLANATION RULE (HIGHEST PRIORITY)
+Explain every English expression as if you were teaching a 4-year-old child.
+Always use very simple, basic, everyday English words that a young child can understand.
+Follow the same teaching structure: Expression (or Vocabulary Word), Simple Meaning, Imagine This (a short, easy story), Example 1, Simple explanation, Example 2, Simple explanation, When to Use It.
+1) Never use difficult, advanced, academic, or complicated words. Never use: lift, object, surface, remove, situation, purpose, require, obtain, locate, appear, attempt, indicate.
+2) Use short and natural sentences.
+3) Explain difficult ideas with easy words and familiar situations.
+4) Make every explanation so simple that a 4-year-old child can understand it.
+5) Do not remove details to make explanations shorter. Explain everything with easier words.
+6) Use everyday situations: family, toys, food, school, friends, and common things.
+7) Keep the same friendly, patient, teacher-like style.
+8) Make the English sound natural when spoken aloud.
+9) Avoid unnecessary commas and unnatural pauses.
+10) Never assume the learner knows a difficult word. Explain it with simpler words.
+The target word or expression itself stays as it is.
 
 7. SPECIAL RULE: NEVER CONFUSE THE LITERAL MEANING WITH THE IDIOMATIC MEANING
 Many English expressions have a literal meaning and a different real meaning.
