@@ -213,6 +213,21 @@ function addBreathingPauses(script: string): string {
     .join('');
 }
 
+/** Vrai si le mot commence par un son voyelle (là où la liaison se fait). */
+function startsWithVowelSound(word: string): boolean {
+  const w = word.toLowerCase().replace(/^["“‘'(]+/, '');
+  if (/^(hour|honest|honou?r|heir)/.test(w)) return true;
+  if (/^(one\b|ones\b|once\b|uni(?![mn])|use|usu|you|euro)/.test(w)) return false;
+  return /^[aeiou]/.test(w);
+}
+
+/** Place « - » entre deux mots liés (« friend - are - on - a »), sans traverser la ponctuation. */
+function separateLiaisons(script: string): string {
+  return script.replace(/(?<=[A-Za-z]) (\S+)/g, (match, next: string) =>
+    startsWithVowelSound(next) ? ` - ${next}` : match
+  );
+}
+
 function normalizeCoachScript(raw: string): string {
   const withoutFences = raw
     .replace(/<think>[\s\S]*?<\/think>/gi, '')
@@ -234,7 +249,7 @@ function normalizeCoachScript(raw: string): string {
     .replace(/^["']|["']$/g, '')
     .trim();
 
-  return sanitizeText(addBreathingPauses(cleaned), 1800);
+  return sanitizeText(separateLiaisons(addBreathingPauses(cleaned)), 1800);
 }
 
 function splitScriptIntoSentenceTexts(script: string): string[] {
