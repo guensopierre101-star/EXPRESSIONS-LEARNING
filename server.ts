@@ -179,6 +179,40 @@ function sanitizeText(input: unknown, maxLen: number): string {
   return input.replace(/[\u0000-\u001F\u007F]/g, ' ').trim().slice(0, maxLen);
 }
 
+/** Mots avant lesquels on peut respirer dans une phrase longue. */
+const PAUSE_WORDS = new Set(['and', 'or', 'but', 'because', 'so', 'when', 'while', 'who', 'which', 'without', 'before', 'after', 'if', 'until', 'to']);
+/** « want to », « forced to »… : on ne coupe pas entre ces mots et « to ». */
+const NO_PAUSE_BEFORE_TO = new Set(['want', 'wants', 'wanted', 'need', 'needs', 'needed', 'going', 'have', 'has', 'had', 'like', 'likes', 'try', 'tries', 'tried', 'trying', 'used', 'able', 'forced', 'how', 'what', 'forward', 'about', 'ready', 'easy', 'difficult', 'happy', 'it', 'them', 'him', 'her', 'me', 'you', 'us', 'talk', 'talking', 'listen', 'go', 'goes', 'went', 'get', 'got', 'give', 'gave', 'begin', 'start', 'started', 'decide', 'decided', 'learn', 'allowed', 'supposed']);
+const NOT_A_VERB_AFTER_TO = new Set(['the', 'a', 'an', 'my', 'your', 'his', 'her', 'their', 'our', 'this', 'that', 'these', 'those', 'me', 'you', 'him', 'them', 'us', 'someone', 'work']);
+
+/**
+ * Ajoute des virgules dans les passages de plus de 8 mots sans ponctuation,
+ * pour que la voix respire. Aucun mot n'est modifié.
+ */
+function addBreathingPauses(script: string): string {
+  return script
+    .split(/(\.{3}|[,;:.!?—])/)
+    .map((part, i) => {
+      if (i % 2 === 1) return part;
+      const words = part.split(' ').filter(Boolean);
+      if (words.length <= 8) return part;
+      let sinceBreak = 0;
+      for (let w = 0; w < words.length; w++) {
+        const word = words[w].toLowerCase();
+        const previous = (words[w - 1] || '').toLowerCase();
+        const next = (words[w + 1] || '').toLowerCase();
+        const skipTo = word === 'to' && (NO_PAUSE_BEFORE_TO.has(previous) || NOT_A_VERB_AFTER_TO.has(next));
+        if (PAUSE_WORDS.has(word) && !skipTo && sinceBreak >= 4 && words.length - w >= 3) {
+          words[w - 1] += ',';
+          sinceBreak = 0;
+        }
+        sinceBreak++;
+      }
+      return (part.startsWith(' ') ? ' ' : '') + words.join(' ') + (part.endsWith(' ') ? ' ' : '');
+    })
+    .join('');
+}
+
 function normalizeCoachScript(raw: string): string {
   const withoutFences = raw
     .replace(/<think>[\s\S]*?<\/think>/gi, '')
@@ -200,7 +234,7 @@ function normalizeCoachScript(raw: string): string {
     .replace(/^["']|["']$/g, '')
     .trim();
 
-  return sanitizeText(cleaned, 1800);
+  return sanitizeText(addBreathingPauses(cleaned), 1800);
 }
 
 function splitScriptIntoSentenceTexts(script: string): string[] {
