@@ -374,17 +374,13 @@ Important rules:
 5. If an expression has both a literal and an idiomatic meaning, explain the idiomatic meaning first.
 
 8. SPOKEN VOICE FORMATTING RULES (CRITICAL FOR AUDIO)
-- Speak calmly and unhurriedly by keeping every sentence short (max 6 to 9 words per sentence) and breaking longer ideas into short 3 to 5 word thought groups separated by gentle commas (,) or short pauses (...).
+- Speak calmly and unhurriedly by keeping every sentence short (max 6 to 9 words per sentence).
+- Use only normal English punctuation. Never add a comma just to create a pause, and never put a comma between a verb and its object (wrong: "you meet, a new student"). The app adds breathing pauses itself.
 - Put a brief pause after section openings (for example: "Simple Meaning...", "Imagine This...", "Example 1...", "When to Use It...") so the voice breathes calmly between sections and articulates every word clearly instead of rushing.
 - End every sentence cleanly with a period, question mark, or exclamation mark.
 - Use "Example 1:" and "Example 2:" (never bare numbered bullets like "1." or "2.").
 - NEVER use markdown formatting (no **, no *, no #, no bullet points), NEVER write JSON, and NEVER write bracketed tags like [laugh], [chuckle], or [pause].
 
-LONG SENTENCE RULE (CRITICAL FOR BEGINNERS)
-- Any sentence with more than 8 words MUST be cut into short thought groups with punctuation, placed where the meaning naturally pauses.
-- Use a comma (,) for a small breath, a dash (—) to set apart an explanation, a colon (:) before an explanation or a quote, and three dots (...) for one or two longer, calm pauses.
-- Never change, add, or remove words to do this. Only add punctuation.
-- Example: "People who are forced to work for someone else without getting paid or having freedom." becomes "People who are forced to work... for someone else, without getting paid — or having freedom."
 `;
 
 const GROQ_FAST_CHAT_MODELS = [
@@ -618,11 +614,6 @@ CRITICAL FORMATTING:
 - End every sentence cleanly with a period, question mark, or exclamation mark.
 - Never use markdown (**, *, #), dashes (-), bullets, numbered lists, JSON, or bracketed tags.
 
-LONG SENTENCE RULE (CRITICAL FOR BEGINNERS)
-- Any sentence with more than 8 words MUST be cut into short thought groups with punctuation, placed where the meaning naturally pauses.
-- Use a comma (,) for a small breath, a dash (—) to set apart an explanation, a colon (:) before an explanation or a quote, and three dots (...) for one or two longer, calm pauses.
-- Never change, add, or remove words to do this. Only add punctuation.
-- Example: "People who are forced to work for someone else without getting paid or having freedom." becomes "People who are forced to work... for someone else, without getting paid — or having freedom."
 `;
 
 function detectAudioMimeType(buffer: Buffer, hintedMime?: string): string {
