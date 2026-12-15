@@ -554,7 +554,7 @@ const EDGE_VOICE_OPTIONS: { id: string; name: string; tag: string }[] = [
 ];
 
 interface EnginePrefs {
-  edgeVoice: string;
+  preferredEdgeVoice: string;
   auto: boolean;
   brain: BrainChoice;
   voice: VoiceChoice;
@@ -565,7 +565,7 @@ const DEFAULT_ENGINE_PREFS: EnginePrefs = {
   auto: true,
   brain: 'gemini',
   voice: 'edge-neural',
-  edgeVoice: 'en-US-JennyNeural',
+  preferredEdgeVoice: 'en-US-EmmaMultilingualNeural',
 };
 
 const BRAIN_OPTIONS: { id: BrainChoice; name: string; hint: string; key: ApiKeyService }[] = [
@@ -587,9 +587,9 @@ function readEnginePrefs(): EnginePrefs {
     const parsed = JSON.parse(raw) as Partial<EnginePrefs>;
     return {
       auto: parsed.auto !== false,
-      edgeVoice: EDGE_VOICE_OPTIONS.some((o) => o.id === parsed.edgeVoice)
-        ? (parsed.edgeVoice as string)
-        : DEFAULT_ENGINE_PREFS.edgeVoice,
+      preferredEdgeVoice: EDGE_VOICE_OPTIONS.some((o) => o.id === parsed.preferredEdgeVoice)
+        ? (parsed.preferredEdgeVoice as string)
+        : DEFAULT_ENGINE_PREFS.preferredEdgeVoice,
       brain: BRAIN_OPTIONS.some((o) => o.id === parsed.brain)
         ? (parsed.brain as BrainChoice)
         : DEFAULT_ENGINE_PREFS.brain,
@@ -607,7 +607,7 @@ function buildRequestHeaders(keys: UserApiKeys, prefs: EnginePrefs): Record<stri
     ...buildKeyHeaders(keys),
     'x-brain-engine': prefs.auto ? 'auto' : prefs.brain,
     'x-voice-engine': prefs.auto ? 'auto' : prefs.voice,
-    'x-edge-voice': prefs.edgeVoice,
+    'x-edge-voice': prefs.preferredEdgeVoice,
   };
 }
 
@@ -2745,8 +2745,8 @@ export default function App() {
                 <select
                   id="edge-voice-select"
                   disabled={isLoading}
-                  value={enginePrefs.edgeVoice}
-                  onChange={(e) => updateEnginePrefs({ edgeVoice: e.target.value })}
+                  value={enginePrefs.preferredEdgeVoice}
+                  onChange={(e) => updateEnginePrefs({ preferredEdgeVoice: e.target.value })}
                   className="w-full min-h-[46px] rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-sm font-medium text-slate-900 focus:bg-white focus:border-blue-600 focus:outline-none disabled:opacity-50"
                 >
                   {EDGE_VOICE_OPTIONS.map((opt) => (
@@ -3141,7 +3141,7 @@ export default function App() {
               <h2 className="text-xs font-medium text-slate-500 truncate">
                 {loadedSessionType === 'correction' ? 'Correction · ' : ''}
                 {loadedEngine === 'edge-neural'
-                  ? EDGE_VOICE_OPTIONS.find((o) => o.id === enginePrefs.edgeVoice)?.name
+                  ? EDGE_VOICE_OPTIONS.find((o) => o.id === enginePrefs.preferredEdgeVoice)?.name
                   : loadedSpeakerOption.name}{' '}
                 ({formatVoiceEngineLabel(loadedEngine)}) · {formatPlaybackRate(playbackRate)}
               </h2>

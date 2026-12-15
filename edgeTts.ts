@@ -24,7 +24,7 @@ export type EdgeVoiceId =
   | 'en-GB-RyanNeural'
   | 'en-GB-ThomasNeural';
 
-export const DEFAULT_EDGE_VOICE: EdgeVoiceId = 'en-US-JennyNeural';
+export const DEFAULT_EDGE_VOICE: EdgeVoiceId = 'en-US-EmmaMultilingualNeural';
 
 export const ALLOWED_EDGE_VOICES: ReadonlySet<EdgeVoiceId> = new Set<EdgeVoiceId>([
   'en-US-JennyNeural',
