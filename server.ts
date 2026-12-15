@@ -1423,8 +1423,8 @@ async function startServer() {
 
   app.post('/api/tts', withUserKeys, async (req: Request, res: Response) => {
     const rawText = sanitizeText(req.body?.text, 1000);
-    // L'écran garde « - » ; la voix l'ignore, on lui donne donc une virgule.
-    const cleaned = stripBracketedTags(rawText).replace(/ - /g, ', ');
+    // L'écran garde « - » ; la voix lit les mots liés d'une traite.
+    const cleaned = stripBracketedTags(rawText).replace(/ - /g, ' ');
     if (!cleaned) {
       res.status(400).json({ error: 'Le texte à prononcer est vide.' });
       return;
