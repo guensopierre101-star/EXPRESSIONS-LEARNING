@@ -190,7 +190,7 @@ const NOT_A_VERB_AFTER_TO = new Set(['the', 'a', 'an', 'my', 'your', 'his', 'her
 const WEAK_PAUSE_WORDS = new Set(['that', 'where', 'for', 'with', 'from', 'by', 'about', 'into', 'like', 'than', 'in', 'on', 'at', 'during', 'through', 'as']);
 /** Dernier choix : respirer avant un groupe nominal. */
 const DETERMINERS = new Set(['the', 'a', 'an', 'my', 'your', 'his', 'her', 'their', 'our', 'this', 'these', 'those', 'some', 'every']);
-const MAX_WORDS_WITHOUT_PAUSE = 8;
+const MAX_WORDS_WITHOUT_PAUSE = 5;
 
 function canPauseBefore(words: string[], at: number, set: Set<string>): boolean {
   const word = words[at].toLowerCase();
@@ -221,7 +221,7 @@ function splitLongGroup(words: string[]): string[] {
 }
 
 /**
- * Ajoute des virgules dans les passages de plus de 8 mots sans ponctuation,
+ * Ajoute des virgules dans les passages de plus de 5 mots sans ponctuation,
  * pour que la voix respire. Aucun mot n'est modifié.
  */
 function addBreathingPauses(script: string): string {
