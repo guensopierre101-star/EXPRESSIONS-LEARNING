@@ -624,12 +624,29 @@ type StressMarks = Record<string, [number, number]>;
 
 const WORD_PATTERN = /[A-Za-z]+(?:['’][A-Za-z]+)?/g;
 
+/** Mots dont l'accent change : nom = 1re syllabe, verbe = 2e. */
+const HOMOGRAPH = /^(record|present|object|produce|permit|conduct|contract|contest|convert|desert|increase|decrease|insult|protest|progress|rebel|refuse|subject|suspect|export|import|transport|project)(s?)$/;
+const BEFORE_NOUN = new Set(['a', 'an', 'the', 'my', 'your', 'his', 'her', 'our', 'their', 'this', 'new', 'no']);
+const BEFORE_VERB = new Set(['to', 'will', 'would', 'can', 'could', 'should', 'must', 'may', 'might', 'i', 'you', 'we', 'they', 'not', "don't", "doesn't", "didn't", "can't", "won't", 'please']);
+
+/** Choisit la syllabe d'après le mot précédent. Rien n'est marqué en cas de doute. */
+function homographStress(word: string, previous: string): [number, number] | undefined {
+  const before = previous.replace('’', "'");
+  const index = BEFORE_NOUN.has(before) ? 0 : BEFORE_VERB.has(before) ? 1 : -1;
+  if (index < 0) return undefined;
+  const group = [...word.matchAll(/[aeiouy]+/g)][index];
+  return group ? [group.index, group.index + group[0].length] : undefined;
+}
+
 /** Texte dont la voyelle accentuée de chaque mot (2 syllabes et plus) est soulignée. */
 function StressText({ text, marks }: { text: string; marks: StressMarks }) {
   const parts: ReactNode[] = [];
   let last = 0;
+  let previous = '';
   for (const match of text.matchAll(WORD_PATTERN)) {
-    const range = marks[match[0].toLowerCase()];
+    const word = match[0].toLowerCase();
+    const range = HOMOGRAPH.test(word) ? homographStress(word, previous) : marks[word];
+    previous = word;
     if (!range) continue;
     const start = match.index + range[0];
     const end = match.index + range[1];
