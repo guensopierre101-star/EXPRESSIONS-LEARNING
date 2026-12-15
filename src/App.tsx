@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
 import {
   ArrowLeft,
@@ -13,9 +13,11 @@ import {
   LogIn,
   LogOut,
   Mic,
+  MoreHorizontal,
   Pause,
   Play,
   RotateCcw,
+  Settings,
   ShieldCheck,
   SlidersHorizontal,
   Square,
@@ -51,13 +53,19 @@ import {
 } from './firebase';
 
 type CoachSpeakerId =
-  | 'aura-2-thalia-en'
-  | 'aura-2-orion-en'
+  | 'M1'
+  | 'M2'
+  | 'M3'
+  | 'M4'
+  | 'M5'
+  | 'F1'
+  | 'F2'
+  | 'F3'
+  | 'F4'
+  | 'F5'
   | 'aura-2-apollo-en'
-  | 'aura-2-andromeda-en'
-  | 'aura-2-arcas-en'
-  | 'aura-2-asteria-en';
-type VoiceEngine = 'kokoro' | 'edge-neural' | 'deepgram-aura-2';
+  | 'aura-2-thalia-en';
+type VoiceEngine = 'supertonic-3' | 'edge-neural' | 'kokoro';
 
 const MIN_PLAYBACK_RATE = 0.5;
 const MAX_PLAYBACK_RATE = 2;
@@ -112,16 +120,27 @@ interface CoachScriptPayload {
   transcript?: string;
   script?: string;
   speaker?: CoachSpeakerId;
+  sttEngineUsed?: 'groq' | 'gemini';
+  sttFallbackReason?: string;
   error?: string;
   sttFallbackSuggested?: boolean;
   timings?: {
+    serverUploadMs?: number;
+    groqWhisperMs?: number;
+    fallbackMs?: number;
     transcriptionMs?: number;
     correctionMs?: number;
+    serverProcessingMs?: number;
   };
 }
 
 interface PracticeTimings {
-  transcriptionMs?: number;
+  uploadMs?: number;
+  groqWhisperMs?: number;
+  fallbackMs?: number;
+  sttEngineUsed?: 'groq' | 'gemini' | 'browser';
+  sttFallbackReason?: string;
+  audioSizeKb?: number;
   correctionMs?: number;
   firstAudioMs?: number;
   totalMs?: number;
@@ -172,12 +191,12 @@ function getSpeechRecognitionConstructor(): SpeechRecognitionCtor | null {
 }
 
 function formatVoiceEngineLabel(engine: VoiceEngine): string {
-  if (engine === 'kokoro') return 'Kokoro';
-  if (engine === 'deepgram-aura-2') return 'Aura-2';
-  return 'Edge';
+  if (engine === 'supertonic-3') return 'WENDEL';
+  if (engine === 'kokoro') return 'MYSTRALSON';
+  return 'SHANA';
 }
 
-const DEFAULT_SPEAKER: CoachSpeakerId = 'aura-2-apollo-en';
+const DEFAULT_SPEAKER: CoachSpeakerId = 'M1';
 const SPEAKER_STORAGE_KEY = 'expression_coach_speaker';
 const LEGACY_SPEAKER_STORAGE_KEY = 'expression_coach_qwen_speaker';
 const HISTORY_STORAGE_KEY = 'expression_coach_practice_history';
@@ -190,44 +209,90 @@ const SPEAKER_OPTIONS: Array<{
   description: string;
 }> = [
   {
-    id: 'aura-2-thalia-en',
-    name: 'Thalia',
-    tag: 'Female',
-    description: 'Clear, Confident & Expressive',
+    id: 'M1',
+    name: 'COICOU',
+    tag: 'Male',
+    description: 'Warm, Clear & Balanced',
   },
   {
-    id: 'aura-2-orion-en',
-    name: 'Orion',
+    id: 'M2',
+    name: 'VESTA',
     tag: 'Male',
-    description: 'Deep, Warm & Confident',
+    description: 'Deep, Calm & Steady',
+  },
+  {
+    id: 'M3',
+    name: 'LEADER',
+    tag: 'Male',
+    description: 'Bright & Natural',
+  },
+  {
+    id: 'M4',
+    name: 'LOMA',
+    tag: 'Male',
+    description: 'Smooth & Friendly',
+  },
+  {
+    id: 'M5',
+    name: 'WINI',
+    tag: 'Male',
+    description: 'Rich & Expressive',
   },
   {
     id: 'aura-2-apollo-en',
-    name: 'Apollo',
+    name: 'GUENSO',
     tag: 'Male',
-    description: 'Calm & Clear',
+    description: 'Warm, Casual & Friendly',
   },
   {
-    id: 'aura-2-andromeda-en',
-    name: 'Andromeda',
+    id: 'F1',
+    name: 'ROSE',
     tag: 'Female',
-    description: 'Warm & Conversational',
+    description: 'Warm, Clear & Natural',
   },
   {
-    id: 'aura-2-arcas-en',
-    name: 'Arcas',
-    tag: 'Male',
-    description: 'Smooth & Deep',
-  },
-  {
-    id: 'aura-2-asteria-en',
-    name: 'Asteria',
+    id: 'F2',
+    name: 'NAHO',
     tag: 'Female',
-    description: 'Bright & Articulate',
+    description: 'Soft & Gentle',
+  },
+  {
+    id: 'F3',
+    name: 'ESTHER',
+    tag: 'Female',
+    description: 'Bright & Expressive',
+  },
+  {
+    id: 'F4',
+    name: 'MONIA',
+    tag: 'Female',
+    description: 'Calm & Articulate',
+  },
+  {
+    id: 'F5',
+    name: 'SEMA',
+    tag: 'Female',
+    description: 'Crisp & Confident',
+  },
+  {
+    id: 'aura-2-thalia-en',
+    name: 'MET.M',
+    tag: 'Female',
+    description: 'Clear, Confident & Energetic',
   },
 ];
 
 const SPEED_MARKS: readonly number[] = [0.5, 1, 1.5, 2];
+
+const LEGACY_SPEAKER_MAP: Record<string, CoachSpeakerId> = {
+  'aura-2-orion-en': 'M2',
+  'aura-2-arcas-en': 'M3',
+  'aura-2-andromeda-en': 'F2',
+  'aura-2-asteria-en': 'F3',
+  Ryan: 'M1',
+  Vivian: 'F1',
+  Serena: 'F2',
+};
 
 function readSavedSpeaker(): CoachSpeakerId {
   try {
@@ -237,9 +302,9 @@ function readSavedSpeaker(): CoachSpeakerId {
     if (saved && SPEAKER_OPTIONS.some((opt) => opt.id === saved)) {
       return saved as CoachSpeakerId;
     }
-    if (saved === 'Ryan') return 'aura-2-apollo-en';
-    if (saved === 'Vivian') return 'aura-2-thalia-en';
-    if (saved === 'Serena') return 'aura-2-andromeda-en';
+    if (saved && saved in LEGACY_SPEAKER_MAP) {
+      return LEGACY_SPEAKER_MAP[saved];
+    }
   } catch {
     // Ignore storage access errors
   }
@@ -298,162 +363,115 @@ function formatTime(sec: number): string {
   return `${m}:${s.toString().padStart(2, '0')}`;
 }
 
-const TARGET_STT_SAMPLE_RATE = 16000;
-
-function encodePcm16MonoWavBase64(samples: Float32Array, sampleRate: number): string {
-  const dataLength = samples.length * 2;
-  const buffer = new ArrayBuffer(44 + dataLength);
-  const view = new DataView(buffer);
-
-  const writeAscii = (offset: number, value: string) => {
-    for (let i = 0; i < value.length; i += 1) {
-      view.setUint8(offset + i, value.charCodeAt(i));
-    }
-  };
-
-  writeAscii(0, 'RIFF');
-  view.setUint32(4, 36 + dataLength, true);
-  writeAscii(8, 'WAVE');
-  writeAscii(12, 'fmt ');
-  view.setUint32(16, 16, true);
-  view.setUint16(20, 1, true);
-  view.setUint16(22, 1, true);
-  view.setUint32(24, sampleRate, true);
-  view.setUint32(28, sampleRate * 2, true);
-  view.setUint16(32, 2, true);
-  view.setUint16(34, 16, true);
-  writeAscii(36, 'data');
-  view.setUint32(40, dataLength, true);
-
-  let offset = 44;
-  for (let i = 0; i < samples.length; i += 1) {
-    const clamped = Math.max(-1, Math.min(1, samples[i]));
-    view.setInt16(offset, clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff, true);
-    offset += 2;
-  }
-
-  const bytes = new Uint8Array(buffer);
-  const chunkSize = 0x8000;
-  let binary = '';
-  for (let i = 0; i < bytes.length; i += chunkSize) {
-    const slice = bytes.subarray(i, Math.min(i + chunkSize, bytes.length));
-    binary += String.fromCharCode(...slice);
-  }
-  return window.btoa(binary);
+function inferUploadExtension(mimeType: string): string {
+  const clean = mimeType.toLowerCase();
+  if (clean.includes('mp4') || clean.includes('m4a') || clean.includes('aac')) return 'm4a';
+  if (clean.includes('ogg') || clean.includes('opus')) return 'ogg';
+  if (clean.includes('wav')) return 'wav';
+  if (clean.includes('mpeg') || clean.includes('mp3')) return 'mp3';
+  return 'webm';
 }
 
-async function blobToRawBase64(blob: Blob): Promise<string> {
-  return new Promise<string>((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onloadend = () => {
-      const result = typeof reader.result === 'string' ? reader.result : '';
-      const commaIdx = result.indexOf(',');
-      const b64 = commaIdx >= 0 ? result.slice(commaIdx + 1) : result;
-      if (!b64) {
-        reject(new Error('Impossible de lire votre enregistrement audio.'));
-        return;
+const CLAUSE_SPLIT_CONNECTORS = new Set([
+  'and',
+  'but',
+  'so',
+  'or',
+  'because',
+  'when',
+  'while',
+  'if',
+  'unless',
+  'until',
+  'where',
+  'which',
+  'who',
+  'that',
+  'before',
+  'after',
+  'then',
+  'since',
+  'although',
+  'though',
+  'for',
+  'with',
+  'about',
+  'without',
+  'instead',
+]);
+
+function splitLongTextNatural(text: string, maxLen = 155): string[] {
+  const trimmed = text.trim();
+  if (trimmed.length <= maxLen) {
+    return trimmed.length > 1 && /[A-Za-z0-9]/.test(trimmed) ? [trimmed] : [];
+  }
+
+  // 1. Try punctuation boundaries (, ;) and pack tiny fragments up to maxLen
+  const punctParts = trimmed
+    .split(/(?<=[,;])\s+/)
+    .map((p) => p.trim())
+    .filter((p) => p.length > 1 && /[A-Za-z0-9]/.test(p));
+
+  if (punctParts.length > 1) {
+    const packed: string[] = [];
+    let current = '';
+    for (const part of punctParts) {
+      const candidate = current ? `${current} ${part}` : part;
+      if (candidate.length <= maxLen) {
+        current = candidate;
+      } else {
+        if (current) packed.push(current);
+        current = part;
       }
-      resolve(b64);
-    };
-    reader.onerror = () => reject(new Error('Impossible de lire votre enregistrement audio.'));
-    reader.readAsDataURL(blob);
-  });
-}
-
-async function prepareRecordedAudioPayload(
-  audioBlob: Blob
-): Promise<{ audioBase64: string; mimeType: string }> {
-  const AudioCtx =
-    window.AudioContext ||
-    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-  const OfflineCtx =
-    window.OfflineAudioContext ||
-    (window as unknown as { webkitOfflineAudioContext?: typeof OfflineAudioContext })
-      .webkitOfflineAudioContext;
-
-  if (!AudioCtx || !OfflineCtx) {
-    return {
-      audioBase64: await blobToRawBase64(audioBlob),
-      mimeType: audioBlob.type || 'audio/webm',
-    };
-  }
-
-  let decodeCtx: AudioContext | null = null;
-  try {
-    const rawArrayBuf = await audioBlob.arrayBuffer();
-    decodeCtx = new AudioCtx();
-    const decoded = await decodeCtx.decodeAudioData(rawArrayBuf.slice(0));
-
-    const targetLength = Math.max(1, Math.ceil(decoded.duration * TARGET_STT_SAMPLE_RATE));
-    const offlineCtx = new OfflineCtx(1, targetLength, TARGET_STT_SAMPLE_RATE);
-    const source = offlineCtx.createBufferSource();
-    source.buffer = decoded;
-    source.connect(offlineCtx.destination);
-    source.start(0);
-
-    const rendered = await offlineCtx.startRendering();
-    const channelData = rendered.getChannelData(0);
-
-    let peak = 0;
-    for (let i = 0; i < channelData.length; i += 1) {
-      const abs = Math.abs(channelData[i]);
-      if (abs > peak) peak = abs;
     }
-
-    if (peak < 0.015) {
-      throw new Error(
-        'USER_SILENCE:Aucun son détecté. Parlez clairement en anglais près du micro avant d’arrêter.'
+    if (current) packed.push(current);
+    if (packed.length > 1 || packed[0].length < trimmed.length) {
+      return packed.flatMap((chunk) =>
+        chunk.length > maxLen ? splitLongTextNatural(chunk, maxLen) : [chunk]
       );
     }
-
-    const trimThreshold = Math.min(0.006, peak * 0.025);
-    let firstActive = 0;
-    while (firstActive < channelData.length && Math.abs(channelData[firstActive]) < trimThreshold) {
-      firstActive += 1;
-    }
-    let lastActive = channelData.length - 1;
-    while (lastActive > firstActive && Math.abs(channelData[lastActive]) < trimThreshold) {
-      lastActive -= 1;
-    }
-
-    const leadingPad = Math.round(0.4 * TARGET_STT_SAMPLE_RATE);
-    const trailingPad = Math.round(0.35 * TARGET_STT_SAMPLE_RATE);
-    const startIdx = Math.max(0, firstActive - leadingPad);
-    const endIdx = Math.min(channelData.length, lastActive + trailingPad);
-    const trimmed = channelData.subarray(startIdx, endIdx);
-
-    if (trimmed.length < Math.round(0.35 * TARGET_STT_SAMPLE_RATE)) {
-      throw new Error(
-        'USER_SILENCE:Enregistrement trop court. Parlez en anglais pendant au moins une seconde avant d’arrêter.'
-      );
-    }
-
-    const outputSamples = new Float32Array(trimmed.length);
-    const gain = peak > 0 && peak < 0.35 ? Math.min(4, 0.55 / peak) : 1;
-    for (let i = 0; i < trimmed.length; i += 1) {
-      outputSamples[i] = Math.max(-1, Math.min(1, trimmed[i] * gain));
-    }
-
-    return {
-      audioBase64: encodePcm16MonoWavBase64(outputSamples, TARGET_STT_SAMPLE_RATE),
-      mimeType: 'audio/wav',
-    };
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : '';
-    if (msg.startsWith('USER_SILENCE:')) {
-      throw new Error(msg.slice('USER_SILENCE:'.length));
-    }
-    return {
-      audioBase64: await blobToRawBase64(audioBlob),
-      mimeType: audioBlob.type || 'audio/webm',
-    };
-  } finally {
-    if (decodeCtx) {
-      void decodeCtx.close().catch(() => {
-        // Ignore decode AudioContext close error
-      });
-    }
   }
+
+  // 2. No punctuation (or single overlong clause): split at a natural connector near midpoint
+  const words = trimmed.split(/\s+/).filter(Boolean);
+  if (words.length < 6) return [trimmed];
+
+  const midChar = trimmed.length / 2;
+  let charPos = 0;
+  let bestConnectorIdx = -1;
+  let bestConnectorDist = Infinity;
+  let bestAnyIdx = -1;
+  let bestAnyDist = Infinity;
+
+  for (let i = 0; i < words.length; i += 1) {
+    if (i >= 3 && i <= words.length - 3) {
+      const leftLen = charPos - 1;
+      const rightLen = trimmed.length - charPos;
+      if (leftLen >= 22 && rightLen >= 22) {
+        const dist = Math.abs(charPos - midChar);
+        if (dist < bestAnyDist) {
+          bestAnyDist = dist;
+          bestAnyIdx = i;
+        }
+        const cleanWord = words[i].toLowerCase().replace(/[^a-z]/g, '');
+        if (CLAUSE_SPLIT_CONNECTORS.has(cleanWord) && dist < bestConnectorDist) {
+          bestConnectorDist = dist;
+          bestConnectorIdx = i;
+        }
+      }
+    }
+    charPos += words[i].length + 1;
+  }
+
+  const splitIdx = bestConnectorIdx !== -1 ? bestConnectorIdx : bestAnyIdx;
+  if (splitIdx === -1) return [trimmed];
+
+  const left = words.slice(0, splitIdx).join(' ');
+  const right = words.slice(splitIdx).join(' ');
+  return [
+    ...splitLongTextNatural(left, maxLen),
+    ...splitLongTextNatural(right, maxLen),
+  ];
 }
 
 function splitCoachingParagraphsToSentences(script: string): string[] {
@@ -461,25 +479,14 @@ function splitCoachingParagraphsToSentences(script: string): string[] {
   if (!cleaned) return [];
 
   const rawSentences = cleaned
-    .split(/(?<!\b\d)(?<=[.!?])(?<!\.\.\.)\s+/)
+    .replace(/\u2026/g, '...')
+    .split(/(?<!\b\d)(?<!\.\.)(?<=[.!?])\s+/)
     .map((s) => s.trim())
-    .filter((s) => s.length > 1);
+    .filter((s) => s.length > 1 && /[A-Za-z0-9]/.test(s));
 
   const chunks: string[] = [];
   for (const sentence of rawSentences) {
-    if (sentence.length <= 200) {
-      chunks.push(sentence);
-      continue;
-    }
-    const subParts = sentence
-      .split(/(?<=[,;])\s+/)
-      .map((p) => p.trim())
-      .filter((p) => p.length > 1);
-    if (subParts.length > 1) {
-      chunks.push(...subParts);
-    } else {
-      chunks.push(sentence);
-    }
+    chunks.push(...splitLongTextNatural(sentence, 155));
   }
   return chunks;
 }
@@ -494,7 +501,7 @@ const API_KEY_FIELDS: {
 }[] = [
   {
     id: 'gemini',
-    label: 'Gemini',
+    label: 'ROOD',
     hint: 'Cerveau principal et transcription.',
     url: 'https://aistudio.google.com/apikey',
     urlLabel: 'aistudio.google.com/apikey',
@@ -502,82 +509,38 @@ const API_KEY_FIELDS: {
   },
   {
     id: 'groq',
-    label: 'Groq',
+    label: 'KALHALHA',
     hint: 'Cerveau de secours rapide et transcription.',
     url: 'https://console.groq.com/keys',
     urlLabel: 'console.groq.com/keys',
     required: false,
   },
-  {
-    id: 'deepgram',
-    label: 'Deepgram',
-    hint: 'Voix Aura-2 en 2e secours (après Edge).',
-    url: 'https://console.deepgram.com',
-    urlLabel: 'console.deepgram.com',
-    required: false,
-  },
-  {
-    id: 'nvidia',
-    label: 'NVIDIA NIM',
-    hint: 'Dernier secours si Gemini et Groq sont saturés.',
-    url: 'https://build.nvidia.com',
-    urlLabel: 'build.nvidia.com',
-    required: false,
-  },
 ];
 
-type BrainChoice = 'gemini' | 'groq' | 'nvidia';
-type VoiceChoice = 'kokoro' | 'edge-neural' | 'deepgram-aura-2';
-
-const EDGE_VOICE_OPTIONS: { id: string; name: string; tag: string }[] = [
-  { id: 'en-US-JennyNeural', name: 'Jenny', tag: 'Femme · Américain' },
-  { id: 'en-US-AriaNeural', name: 'Aria', tag: 'Femme · Américain' },
-  { id: 'en-US-AvaNeural', name: 'Ava', tag: 'Femme · Américain' },
-  { id: 'en-US-EmmaNeural', name: 'Emma', tag: 'Femme · Américain' },
-  { id: 'en-US-MichelleNeural', name: 'Michelle', tag: 'Femme · Américain' },
-  { id: 'en-US-AvaMultilingualNeural', name: 'Ava Multilingual', tag: 'Femme · Américain' },
-  { id: 'en-US-EmmaMultilingualNeural', name: 'Emma Multilingual', tag: 'Femme · Américain' },
-  { id: 'en-GB-SoniaNeural', name: 'Sonia', tag: 'Femme · Britannique' },
-  { id: 'en-GB-LibbyNeural', name: 'Libby', tag: 'Femme · Britannique' },
-  { id: 'en-AU-NatashaNeural', name: 'Natasha', tag: 'Femme · Australien' },
-  { id: 'en-US-GuyNeural', name: 'Guy', tag: 'Homme · Américain' },
-  { id: 'en-US-AndrewNeural', name: 'Andrew', tag: 'Homme · Américain' },
-  { id: 'en-US-BrianNeural', name: 'Brian', tag: 'Homme · Américain' },
-  { id: 'en-US-ChristopherNeural', name: 'Christopher', tag: 'Homme · Américain' },
-  { id: 'en-US-EricNeural', name: 'Eric', tag: 'Homme · Américain' },
-  { id: 'en-US-RogerNeural', name: 'Roger', tag: 'Homme · Américain' },
-  { id: 'en-US-SteffanNeural', name: 'Steffan', tag: 'Homme · Américain' },
-  { id: 'en-US-AndrewMultilingualNeural', name: 'Andrew Multilingual', tag: 'Homme · Américain' },
-  { id: 'en-US-BrianMultilingualNeural', name: 'Brian Multilingual', tag: 'Homme · Américain' },
-  { id: 'en-GB-RyanNeural', name: 'Ryan', tag: 'Homme · Britannique' },
-  { id: 'en-GB-ThomasNeural', name: 'Thomas', tag: 'Homme · Britannique' },
-];
+type BrainChoice = 'gemini' | 'groq';
+type VoiceChoice = 'supertonic-3' | 'edge-neural' | 'kokoro';
 
 interface EnginePrefs {
-  preferredEdgeVoice: string;
   auto: boolean;
   brain: BrainChoice;
   voice: VoiceChoice;
 }
 
 const ENGINE_PREFS_STORAGE_KEY = 'expression_coach_engines';
-const DEFAULT_ENGINE_PREFS: EnginePrefs = {
-  auto: true,
-  brain: 'gemini',
-  voice: 'edge-neural',
-  preferredEdgeVoice: 'en-US-EmmaMultilingualNeural',
-};
+const DEFAULT_ENGINE_PREFS: EnginePrefs = { auto: true, brain: 'gemini', voice: 'supertonic-3' };
 
-const BRAIN_OPTIONS: { id: BrainChoice; name: string; hint: string; key: ApiKeyService }[] = [
-  { id: 'gemini', name: 'Gemini', hint: 'Principal · Précis', key: 'gemini' },
-  { id: 'groq', name: 'Groq', hint: 'Secours rapide', key: 'groq' },
-  { id: 'nvidia', name: 'NVIDIA NIM', hint: 'Modèles ouverts', key: 'nvidia' },
+const BRAIN_OPTIONS: { id: BrainChoice; name: string; key: ApiKeyService }[] = [
+  { id: 'gemini', name: 'ROOD', key: 'gemini' },
+  { id: 'groq', name: 'KALHALHA', key: 'groq' },
 ];
 
-const VOICE_OPTIONS: { id: VoiceChoice; name: string; hint: string; key: ApiKeyService | null }[] = [
-  { id: 'kokoro', name: 'Kokoro', hint: 'Dernier secours', key: null },
-  { id: 'edge-neural', name: 'Edge Neural', hint: 'Principal · Gratuit', key: null },
-  { id: 'deepgram-aura-2', name: 'Deepgram Aura-2', hint: '2e secours', key: 'deepgram' },
+const VOICE_OPTIONS: {
+  id: VoiceChoice;
+  name: string;
+}[] = [
+  { id: 'supertonic-3', name: 'WENDEL' },
+  { id: 'edge-neural', name: 'SHANA' },
+  { id: 'kokoro', name: 'MYSTRALSON' },
 ];
 
 function readEnginePrefs(): EnginePrefs {
@@ -585,16 +548,14 @@ function readEnginePrefs(): EnginePrefs {
     const raw = window.localStorage.getItem(ENGINE_PREFS_STORAGE_KEY);
     if (!raw) return DEFAULT_ENGINE_PREFS;
     const parsed = JSON.parse(raw) as Partial<EnginePrefs>;
+    const savedVoice = parsed.voice;
     return {
       auto: parsed.auto !== false,
-      preferredEdgeVoice: EDGE_VOICE_OPTIONS.some((o) => o.id === parsed.preferredEdgeVoice)
-        ? (parsed.preferredEdgeVoice as string)
-        : DEFAULT_ENGINE_PREFS.preferredEdgeVoice,
       brain: BRAIN_OPTIONS.some((o) => o.id === parsed.brain)
         ? (parsed.brain as BrainChoice)
         : DEFAULT_ENGINE_PREFS.brain,
-      voice: VOICE_OPTIONS.some((o) => o.id === parsed.voice)
-        ? (parsed.voice as VoiceChoice)
+      voice: VOICE_OPTIONS.some((o) => o.id === savedVoice)
+        ? (savedVoice as VoiceChoice)
         : DEFAULT_ENGINE_PREFS.voice,
     };
   } catch {
@@ -607,7 +568,6 @@ function buildRequestHeaders(keys: UserApiKeys, prefs: EnginePrefs): Record<stri
     ...buildKeyHeaders(keys),
     'x-brain-engine': prefs.auto ? 'auto' : prefs.brain,
     'x-voice-engine': prefs.auto ? 'auto' : prefs.voice,
-    'x-edge-voice': prefs.preferredEdgeVoice,
   };
 }
 
@@ -615,59 +575,15 @@ function buildKeyHeaders(keys: UserApiKeys): Record<string, string> {
   const headers: Record<string, string> = {};
   if (keys.gemini) headers['x-user-gemini-key'] = keys.gemini;
   if (keys.groq) headers['x-user-groq-key'] = keys.groq;
-  if (keys.deepgram) headers['x-user-deepgram-key'] = keys.deepgram;
-  if (keys.nvidia) headers['x-user-nvidia-key'] = keys.nvidia;
   return headers;
-}
-
-type StressMarks = Record<string, [number, number]>;
-
-const WORD_PATTERN = /[A-Za-z]+(?:['’][A-Za-z]+)?/g;
-
-/** Mots dont l'accent change : nom = 1re syllabe, verbe = 2e. */
-const HOMOGRAPH = /^(record|present|object|produce|permit|conduct|contract|contest|convert|desert|increase|decrease|insult|protest|progress|rebel|refuse|subject|suspect|export|import|transport|project)(s?)$/;
-const BEFORE_NOUN = new Set(['a', 'an', 'the', 'my', 'your', 'his', 'her', 'our', 'their', 'this', 'new', 'no']);
-const BEFORE_VERB = new Set(['to', 'will', 'would', 'can', 'could', 'should', 'must', 'may', 'might', 'i', 'you', 'we', 'they', 'not', "don't", "doesn't", "didn't", "can't", "won't", 'please']);
-
-/** Choisit la syllabe d'après le mot précédent. Rien n'est marqué en cas de doute. */
-function homographStress(word: string, previous: string): [number, number] | undefined {
-  const before = previous.replace('’', "'");
-  const index = BEFORE_NOUN.has(before) ? 0 : BEFORE_VERB.has(before) ? 1 : -1;
-  if (index < 0) return undefined;
-  const group = [...word.matchAll(/[aeiouy]+/g)][index];
-  return group ? [group.index, group.index + group[0].length] : undefined;
-}
-
-/** Texte dont la voyelle accentuée de chaque mot (2 syllabes et plus) est soulignée. */
-function StressText({ text, marks }: { text: string; marks: StressMarks }) {
-  const parts: ReactNode[] = [];
-  let last = 0;
-  let previous = '';
-  for (const match of text.matchAll(WORD_PATTERN)) {
-    const word = match[0].toLowerCase();
-    const range = HOMOGRAPH.test(word) ? homographStress(word, previous) : marks[word];
-    previous = word;
-    if (!range) continue;
-    const start = match.index + range[0];
-    const end = match.index + range[1];
-    parts.push(
-      text.slice(last, start),
-      <span key={start} className="font-bold text-blue-700 underline decoration-2 underline-offset-4">
-        {text.slice(start, end)}
-      </span>
-    );
-    last = end;
-  }
-  parts.push(text.slice(last));
-  return <>{parts}</>;
 }
 
 export default function App() {
   const [expression, setExpression] = useState('');
   const [speaker, setSpeaker] = useState<CoachSpeakerId>(() => readSavedSpeaker());
   const [showTranscript, setShowTranscript] = useState(false);
-  const [stressMarks, setStressMarks] = useState<StressMarks>({});
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<'voice' | 'keys'>('voice');
 
   const [isLoading, setIsLoading] = useState(false);
   const [isCorrecting, setIsCorrecting] = useState(false);
@@ -685,7 +601,7 @@ export default function App() {
   const [loadedSessionType, setLoadedSessionType] = useState<'coach' | 'correction'>('coach');
   const [loadedStudentTranscript, setLoadedStudentTranscript] = useState<string | null>(null);
   const [loadedSpeaker, setLoadedSpeaker] = useState<CoachSpeakerId>(DEFAULT_SPEAKER);
-  const [loadedEngine, setLoadedEngine] = useState<VoiceEngine>('kokoro');
+  const [loadedEngine, setLoadedEngine] = useState<VoiceEngine>('supertonic-3');
   const [fullAudioBase64, setFullAudioBase64] = useState<string | null>(null);
   const [sentences, setSentences] = useState<CoachSentence[]>([]);
   const [activeIndex, setActiveIndex] = useState<number | null>(null);
@@ -697,7 +613,10 @@ export default function App() {
   const [duration, setDuration] = useState(0);
 
   const [historyItems, setHistoryItems] = useState<PracticeHistoryItem[]>([]);
-  const [showHistory, setShowHistory] = useState(true);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [historyMenuOpen, setHistoryMenuOpen] = useState(false);
+  const [historyConfirmClear, setHistoryConfirmClear] = useState(false);
+  const [confirmDeleteItemId, setConfirmDeleteItemId] = useState<string | null>(null);
   const [authReady, setAuthReady] = useState(false);
   const [authUser, setAuthUser] = useState<User | null>(null);
   const [authBusy, setAuthBusy] = useState(false);
@@ -712,7 +631,6 @@ export default function App() {
   const [enginePrefs, setEnginePrefs] = useState<EnginePrefs>(() => readEnginePrefs());
   const enginePrefsRef = useRef<EnginePrefs>(enginePrefs);
   const [keysLoaded, setKeysLoaded] = useState(false);
-  const [keysOpen, setKeysOpen] = useState(false);
   const [keyDrafts, setKeyDrafts] = useState<UserApiKeys>({});
   const [keyTests, setKeyTests] = useState<
     Partial<Record<ApiKeyService, { busy: boolean; ok?: boolean; message?: string }>>
@@ -721,6 +639,10 @@ export default function App() {
   const [keysMessage, setKeysMessage] = useState<string | null>(null);
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const audioSlot0Ref = useRef<HTMLAudioElement | null>(null);
+  const audioSlot1Ref = useRef<HTMLAudioElement | null>(null);
+  const activeSlotRef = useRef<0 | 1>(0);
+  const blobUrlCacheRef = useRef<Map<string, string>>(new Map());
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const speechRecognitionRef = useRef<BrowserSpeechRecognition | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
@@ -790,57 +712,29 @@ export default function App() {
     }
   }, [speaker]);
 
-  // Accent des syllabes : les mots affichés sont cherchés dans un dictionnaire de prononciation.
-  const stressWords = Array.from(
-    new Set(
-      `${loadedExpression || ''} ${sentences.map((s) => s.text).join(' ')}`
-        .toLowerCase()
-        .match(WORD_PATTERN) || []
-    )
-  ).join(' ');
-
-  useEffect(() => {
-    if (!stressWords) return;
-    let active = true;
-    fetch('/api/stress', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ words: stressWords.split(' ') }),
-    })
-      .then((response) => response.json())
-      .then((payload: { marks?: StressMarks }) => {
-        if (active) setStressMarks(payload.marks || {});
-      })
-      .catch(() => {
-        // Sans marquage, le texte reste simplement affiché tel quel.
-      });
-    return () => {
-      active = false;
-    };
-  }, [stressWords]);
-
   const isAdmin = isAdminUser(authUser);
   const isAccessApproved = Boolean(authUser && (isAdmin || accessStatus === 'approved'));
 
   useEffect(() => {
-    const timer = window.setTimeout(() => {
-      void fetch('/api/tts', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...buildRequestHeaders(userKeysRef.current, enginePrefsRef.current),
-        },
-        body: JSON.stringify({
-          text: 'Hi.',
-          speaker,
-          speed: playbackRateRef.current,
-          warmup: true,
-        }),
-      }).catch(() => {
-        // Ignore silent Kokoro warmup error
-      });
-    }, 300);
-    return () => window.clearTimeout(timer);
+    // Keep server HTTP connection + Kokoro TTS warm immediately when the app opens
+    void fetch('/api/warmup', { cache: 'no-store' }).catch(() => {
+      // Ignore silent warmup error
+    });
+    void fetch('/api/tts', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...buildRequestHeaders(userKeysRef.current, enginePrefsRef.current),
+      },
+      body: JSON.stringify({
+        text: 'Hi.',
+        speaker,
+        speed: playbackRateRef.current,
+        warmup: true,
+      }),
+    }).catch(() => {
+      // Ignore silent Kokoro warmup error
+    });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -966,7 +860,10 @@ export default function App() {
         userKeysRef.current = loaded;
         setUserKeys(loaded);
         setKeyDrafts(loaded);
-        if (!loaded.gemini && !loaded.groq) setKeysOpen(true);
+        if (!loaded.gemini && !loaded.groq) {
+          setSettingsTab('keys');
+          setSettingsOpen(true);
+        }
       } catch {
         if (!active) return;
         setKeysMessage('Impossible de charger vos clés pour le moment.');
@@ -992,10 +889,6 @@ export default function App() {
     lessonCacheRef.current.clear();
     sentenceCacheRef.current.clear();
     inFlightSentenceRef.current.clear();
-    // L'audio déjà attaché aux phrases affichées doit être régénéré avec la nouvelle voix.
-    const stale = sentencesRef.current.map((s) => ({ ...s, cachedSpeaker: undefined }));
-    sentencesRef.current = stale;
-    setSentences(stale);
   };
 
   const handleTestKey = async (service: ApiKeyService) => {
@@ -1105,14 +998,74 @@ export default function App() {
     mediaRecorderRef.current = null;
   }, []);
 
+  const toPlayableAudioUrl = useCallback((rawSrc: string): string => {
+    if (!rawSrc.startsWith('data:audio/')) return rawSrc;
+    const cached = blobUrlCacheRef.current.get(rawSrc);
+    if (cached) return cached;
+    try {
+      const commaIdx = rawSrc.indexOf(',');
+      if (commaIdx < 0) return rawSrc;
+      const meta = rawSrc.slice(5, commaIdx);
+      const mimeType = meta.split(';')[0] || 'audio/wav';
+      const base64Data = rawSrc.slice(commaIdx + 1);
+      const binary = window.atob(base64Data);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i += 1) {
+        bytes[i] = binary.charCodeAt(i);
+      }
+      const objectUrl = URL.createObjectURL(new Blob([bytes], { type: mimeType }));
+      if (blobUrlCacheRef.current.size >= 120) {
+        const oldestKey = blobUrlCacheRef.current.keys().next().value;
+        if (oldestKey !== undefined) {
+          const oldestUrl = blobUrlCacheRef.current.get(oldestKey);
+          blobUrlCacheRef.current.delete(oldestKey);
+          if (oldestUrl) URL.revokeObjectURL(oldestUrl);
+        }
+      }
+      blobUrlCacheRef.current.set(rawSrc, objectUrl);
+      return objectUrl;
+    } catch {
+      return rawSrc;
+    }
+  }, []);
+
+  const getStandbySlot = useCallback((): { slot: 0 | 1; el: HTMLAudioElement | null } => {
+    const nextSlot: 0 | 1 = activeSlotRef.current === 0 ? 1 : 0;
+    return {
+      slot: nextSlot,
+      el: nextSlot === 0 ? audioSlot0Ref.current : audioSlot1Ref.current,
+    };
+  }, []);
+
+  const preloadStandbyAudio = useCallback(
+    (rawSrc?: string) => {
+      if (!rawSrc || (!rawSrc.startsWith('data:audio/') && !rawSrc.startsWith('https://'))) return;
+      const { el } = getStandbySlot();
+      if (!el || el.dataset.rawSrc === rawSrc) return;
+      el.dataset.rawSrc = rawSrc;
+      el.src = toPlayableAudioUrl(rawSrc);
+      el.defaultPlaybackRate = playbackRateRef.current;
+      el.playbackRate = playbackRateRef.current;
+      el.load();
+    },
+    [getStandbySlot, toPlayableAudioUrl]
+  );
+
   useEffect(() => {
+    const blobCache = blobUrlCacheRef.current;
     return () => {
       clearInterSentenceTimer();
       stopActiveRecorderStream();
-      if (audioRef.current) {
-        audioRef.current.pause();
-        audioRef.current.removeAttribute('src');
+      for (const el of [audioSlot0Ref.current, audioSlot1Ref.current]) {
+        if (el) {
+          el.pause();
+          el.removeAttribute('src');
+        }
       }
+      for (const objectUrl of blobCache.values()) {
+        URL.revokeObjectURL(objectUrl);
+      }
+      blobCache.clear();
     };
   }, [clearInterSentenceTimer, stopActiveRecorderStream]);
 
@@ -1125,6 +1078,30 @@ export default function App() {
     });
   }, []);
 
+  const preloadNextInSequence = useCallback(
+    (currentIndex: number | null) => {
+      if (currentIndex === null || playModeRef.current !== 'sequence') return;
+      const nextSentence = sentencesRef.current[currentIndex + 1];
+      if (!nextSentence) return;
+      const ctx = activeLessonContextRef.current;
+      const currentSpeed = playbackRateRef.current;
+      const matchingNextSrc =
+        nextSentence.audioBase64 &&
+        nextSentence.cachedSpeaker === ctx.speaker &&
+        nextSentence.cachedSpeed === currentSpeed
+          ? nextSentence.audioBase64
+          : undefined;
+      const nextSrc =
+        sentenceCacheRef.current.get(
+          buildSentenceCacheKey(ctx.speaker, nextSentence.text, currentSpeed)
+        )?.audioBase64 || matchingNextSrc;
+      if (nextSrc) {
+        preloadStandbyAudio(nextSrc);
+      }
+    },
+    [preloadStandbyAudio]
+  );
+
   const playAudioSource = useCallback(
     async (
       src: string,
@@ -1132,8 +1109,8 @@ export default function App() {
       index: number | null,
       autoPlay: boolean
     ) => {
-      const audio = audioRef.current;
-      if (!audio) return;
+      const currentEl = audioRef.current ?? audioSlot0Ref.current;
+      if (!currentEl) return;
       clearInterSentenceTimer();
       if (!src.startsWith('data:audio/') && !src.startsWith('https://')) {
         setError('Source audio invalide.');
@@ -1146,14 +1123,36 @@ export default function App() {
       setActiveIndex(index);
       activeIndexRef.current = index;
 
-      audio.pause();
-      audio.src = src;
-      audio.defaultPlaybackRate = playbackRateRef.current;
-      audio.playbackRate = playbackRateRef.current;
-      audio.load();
+      if (!currentEl.paused && !currentEl.ended) {
+        currentEl.pause();
+      }
+
+      const standby = getStandbySlot();
+      const canUsePreloadedStandby =
+        Boolean(standby.el) &&
+        standby.el?.dataset.rawSrc === src &&
+        (standby.el?.readyState ?? 0) >= 2;
+
+      const playableUrl = toPlayableAudioUrl(src);
+      let targetEl = currentEl;
+      let swappedToStandby = false;
+
+      if (canUsePreloadedStandby && standby.el) {
+        activeSlotRef.current = standby.slot;
+        audioRef.current = standby.el;
+        targetEl = standby.el;
+        swappedToStandby = true;
+        currentEl.dataset.rawSrc = '';
+      } else {
+        currentEl.dataset.rawSrc = src;
+        currentEl.src = playableUrl;
+      }
+
+      targetEl.defaultPlaybackRate = playbackRateRef.current;
+      targetEl.playbackRate = playbackRateRef.current;
 
       setCurrentTime(0);
-      setDuration(0);
+      setDuration(Number.isFinite(targetEl.duration) ? targetEl.duration : 0);
 
       if (!autoPlay) {
         setIsPlaying(false);
@@ -1161,11 +1160,30 @@ export default function App() {
       }
 
       try {
-        await audio.play();
-        audio.playbackRate = playbackRateRef.current;
+        try {
+          await targetEl.play();
+        } catch (firstErr) {
+          const errName = firstErr instanceof Error ? firstErr.name : '';
+          if (swappedToStandby && errName === 'NotAllowedError') {
+            activeSlotRef.current = standby.slot === 0 ? 1 : 0;
+            audioRef.current = currentEl;
+            targetEl = currentEl;
+            currentEl.dataset.rawSrc = src;
+            currentEl.src = playableUrl;
+            currentEl.defaultPlaybackRate = playbackRateRef.current;
+            currentEl.playbackRate = playbackRateRef.current;
+            await currentEl.play();
+          } else {
+            throw firstErr;
+          }
+        }
+        targetEl.playbackRate = playbackRateRef.current;
         setIsPlaying(true);
         if (index !== null) {
           markSentenceHeard(index);
+        }
+        if (mode === 'sequence') {
+          preloadNextInSequence(index);
         }
       } catch (playErr) {
         setIsPlaying(false);
@@ -1177,7 +1195,7 @@ export default function App() {
         }
       }
     },
-    [markSentenceHeard]
+    [clearInterSentenceTimer, getStandbySlot, markSentenceHeard, preloadNextInSequence, toPlayableAudioUrl]
   );
 
   const fetchSentenceAudio = useCallback(
@@ -1198,33 +1216,60 @@ export default function App() {
       }
 
       const requestPromise = (async (): Promise<CachedSentenceAudio> => {
-        const response = await fetch('/api/tts', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', ...buildRequestHeaders(userKeysRef.current, enginePrefsRef.current) },
-          body: JSON.stringify({
-            text,
-            speaker: targetSpeaker,
-            speed: targetSpeed,
-          }),
-        });
+        const requestOnce = async () => {
+          const response = await fetch('/api/tts', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              ...buildRequestHeaders(userKeysRef.current, enginePrefsRef.current),
+            },
+            body: JSON.stringify({
+              text,
+              speaker: targetSpeaker,
+              speed: targetSpeed,
+            }),
+          });
 
-        const payload = (await response.json().catch(() => ({}))) as {
-          audioBase64?: string;
-          mimeType?: string;
-          engine?: VoiceEngine;
-          error?: string;
+          const rawBody = await response.text();
+          let payload: {
+            audioBase64?: string;
+            mimeType?: string;
+            engine?: VoiceEngine;
+            error?: string;
+          } = {};
+          try {
+            payload = rawBody ? (JSON.parse(rawBody) as typeof payload) : {};
+          } catch {
+            payload = {};
+          }
+          return { response, payload };
         };
 
+        let attempt = await requestOnce().catch(() => null);
+        if (
+          !attempt ||
+          (!attempt.response.ok &&
+            attempt.response.status >= 500 &&
+            !attempt.payload.error)
+        ) {
+          await new Promise((r) => setTimeout(r, 450));
+          attempt = await requestOnce();
+        }
+
+        const { response, payload } = attempt;
         if (!response.ok || !payload.audioBase64?.startsWith('data:audio/')) {
-          throw new Error(payload.error || 'Impossible de synthétiser cette phrase.');
+          const fallbackMsg = response.ok
+            ? 'Réponse audio invalide reçue du serveur.'
+            : `Impossible de synthétiser cette phrase (HTTP ${response.status}).`;
+          throw new Error(payload.error || fallbackMsg);
         }
 
         const resolvedEngine: VoiceEngine =
           payload.engine === 'edge-neural'
             ? 'edge-neural'
-            : payload.engine === 'deepgram-aura-2'
-              ? 'deepgram-aura-2'
-              : 'kokoro';
+            : payload.engine === 'kokoro'
+              ? 'kokoro'
+              : 'supertonic-3';
         const result: CachedSentenceAudio = {
           audioBase64: payload.audioBase64,
           mimeType: payload.mimeType,
@@ -1264,8 +1309,11 @@ export default function App() {
         );
       sentencesRef.current = updateList(sentencesRef.current);
       setSentences(updateList);
+      if (playModeRef.current === 'sequence' && activeIndexRef.current === index - 1) {
+        preloadStandbyAudio(audio.audioBase64);
+      }
     },
-    []
+    [preloadStandbyAudio]
   );
 
   const prefetchRemainingSentences = useCallback(
@@ -1277,27 +1325,34 @@ export default function App() {
       lessonEngine: VoiceEngine,
       targetSpeed: number = playbackRateRef.current
     ) => {
-      let nextCursor = 1;
-      const concurrency = Math.min(2, Math.max(1, sentenceTexts.length - 1));
+      const attachAt = async (idx: number) => {
+        if (idx >= sentenceTexts.length || prefetchSessionRef.current !== sessionId) return;
+        const text = sentenceTexts[idx];
+        try {
+          const audio = await fetchSentenceAudio(text, targetSpeaker, targetSpeed);
+          if (prefetchSessionRef.current !== sessionId) return;
+          attachSentenceAudio(idx, text, audio, targetSpeaker, targetSpeed);
+        } catch {
+          // Keep silent during background prefetch; on-demand playback handles retries
+        }
+      };
 
-      const runWorker = async () => {
+      // Worker 1 attaches pre-started sentence 1 then continues on 2+;
+      // Worker 2 starts immediately on sentence 2+ so 2 requests stay in-flight smoothly
+      let nextCursor = 2;
+      const runQueueWorker = async (startWithSecond: boolean) => {
+        if (startWithSecond && sentenceTexts.length > 1) {
+          await attachAt(1);
+        }
         while (prefetchSessionRef.current === sessionId) {
           const idx = nextCursor;
           nextCursor += 1;
           if (idx >= sentenceTexts.length) return;
-
-          const text = sentenceTexts[idx];
-          try {
-            const audio = await fetchSentenceAudio(text, targetSpeaker, targetSpeed);
-            if (prefetchSessionRef.current !== sessionId) return;
-            attachSentenceAudio(idx, text, audio, targetSpeaker, targetSpeed);
-          } catch {
-            // Keep silent during background prefetch; on-demand playback handles retries
-          }
+          await attachAt(idx);
         }
       };
 
-      await Promise.all(Array.from({ length: concurrency }, () => runWorker()));
+      await Promise.all([runQueueWorker(true), runQueueWorker(false)]);
 
       if (prefetchSessionRef.current === sessionId) {
         const snapshot = sentencesRef.current;
@@ -1386,6 +1441,11 @@ export default function App() {
     setExpression(cleaned);
     setError(null);
     setSettingsOpen(false);
+    setHistoryOpen(false);
+    setHistoryMenuOpen(false);
+    setHistoryConfirmClear(false);
+    setConfirmDeleteItemId(null);
+    setAdminOpen(false);
 
     // Déverrouillage mobile dans le gestionnaire de clic utilisateur
     if (audioRef.current) {
@@ -1406,20 +1466,43 @@ export default function App() {
 
     setIsLoading(true);
     try {
-      const response = await fetch('/api/coach-audio', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...buildRequestHeaders(userKeysRef.current, enginePrefsRef.current) },
-        body: JSON.stringify({
-          expression: cleaned,
-          speaker,
-          scriptOnly: true,
-        }),
-      });
+      const requestCoachScript = async () => {
+        const response = await fetch('/api/coach-audio', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...buildRequestHeaders(userKeysRef.current, enginePrefsRef.current),
+          },
+          body: JSON.stringify({
+            expression: cleaned,
+            speaker,
+            scriptOnly: true,
+          }),
+        });
+        const rawBody = await response.text();
+        let scriptPayload: CoachScriptPayload = {};
+        try {
+          scriptPayload = rawBody ? (JSON.parse(rawBody) as CoachScriptPayload) : {};
+        } catch {
+          scriptPayload = {};
+        }
+        return { response, scriptPayload };
+      };
 
-      const scriptPayload = (await response.json().catch(() => ({}))) as CoachScriptPayload;
+      let attempt = await requestCoachScript().catch(() => null);
+      if (
+        !attempt ||
+        (!attempt.response.ok && attempt.response.status >= 500 && !attempt.scriptPayload.error)
+      ) {
+        await new Promise((r) => setTimeout(r, 450));
+        attempt = await requestCoachScript();
+      }
+
+      const { response, scriptPayload } = attempt;
       if (!response.ok || typeof scriptPayload.script !== 'string') {
         throw new Error(
-          scriptPayload.error || 'Le service vocal du coach est temporairement indisponible.'
+          scriptPayload.error ||
+            `Le service vocal du coach est temporairement indisponible (HTTP ${response.status}).`
         );
       }
 
@@ -1430,7 +1513,11 @@ export default function App() {
 
       const resolvedSpeaker = scriptPayload.speaker || speaker;
       const activeSpeed = playbackRateRef.current;
-      const firstAudio = await fetchSentenceAudio(sentenceTexts[0], resolvedSpeaker, activeSpeed);
+      const firstAudioPromise = fetchSentenceAudio(sentenceTexts[0], resolvedSpeaker, activeSpeed);
+      if (sentenceTexts.length > 1) {
+        void fetchSentenceAudio(sentenceTexts[1], resolvedSpeaker, activeSpeed).catch(() => {});
+      }
+      const firstAudio = await firstAudioPromise;
 
       if (prefetchSessionRef.current !== sessionId) return;
 
@@ -1506,7 +1593,7 @@ export default function App() {
 
   const sendPracticePayload = async (
     bodyPayload:
-      | { expression: string; speaker: CoachSpeakerId; audioBase64: string; mimeType: string }
+      | { expression: string; speaker: CoachSpeakerId; audioBlob: Blob }
       | { expression: string; speaker: CoachSpeakerId; textAttempt: string }
   ) => {
     const cleanedExpr = bodyPayload.expression;
@@ -1517,6 +1604,8 @@ export default function App() {
     setError(null);
     setShowWebSpeechFallback(false);
     setSettingsOpen(false);
+    setHistoryOpen(false);
+    setAdminOpen(false);
     setIsCorrecting(true);
     setIsAudioLoading(false);
 
@@ -1525,13 +1614,38 @@ export default function App() {
     }
 
     try {
+      let fetchHeaders: Record<string, string> = buildRequestHeaders(
+        userKeysRef.current,
+        enginePrefsRef.current
+      );
+      let fetchBody: BodyInit;
+      let audioSizeKb: number | undefined;
+
+      if ('audioBlob' in bodyPayload) {
+        audioSizeKb = Number((bodyPayload.audioBlob.size / 1024).toFixed(1));
+        console.log(
+          `[TIMING] audio_upload_size: ${audioSizeKb.toFixed(1)} KB (${bodyPayload.audioBlob.type || 'audio/webm'})`
+        );
+        const formData = new FormData();
+        const ext = inferUploadExtension(bodyPayload.audioBlob.type || 'audio/webm');
+        formData.append('audio', bodyPayload.audioBlob, `recording.${ext}`);
+        formData.append('expression', cleanedExpr);
+        formData.append('speaker', bodyPayload.speaker);
+        fetchBody = formData;
+      } else {
+        fetchHeaders = { 'Content-Type': 'application/json', ...fetchHeaders };
+        fetchBody = JSON.stringify(bodyPayload);
+      }
+
+      const fetchStartMs = Date.now();
       const response = await fetch('/api/practice-speaking', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...buildRequestHeaders(userKeysRef.current, enginePrefsRef.current) },
-        body: JSON.stringify(bodyPayload),
+        headers: fetchHeaders,
+        body: fetchBody,
       });
 
       const rawBody = await response.text();
+      const roundTripMs = Date.now() - fetchStartMs;
       let payload: CoachScriptPayload = {};
       try {
         payload = rawBody ? (JSON.parse(rawBody) as CoachScriptPayload) : {};
@@ -1548,18 +1662,40 @@ export default function App() {
         );
       }
 
-      if (payload.timings) {
-        if (typeof payload.timings.transcriptionMs === 'number') {
-          console.log(`[TIMING] (a) groq_transcription: ${payload.timings.transcriptionMs}ms`);
-        }
-        if (typeof payload.timings.correctionMs === 'number') {
-          console.log(`[TIMING] (b) groq_correction: ${payload.timings.correctionMs}ms`);
-        }
+      const serverProcMs = payload.timings?.serverProcessingMs ?? 0;
+      const serverUpMs = payload.timings?.serverUploadMs ?? 0;
+      const uploadMs =
+        'audioBlob' in bodyPayload ? Math.max(serverUpMs, roundTripMs - serverProcMs) : 0;
+      const groqWhisperMs = payload.timings?.groqWhisperMs ?? 0;
+      const fallbackMs = payload.timings?.fallbackMs ?? 0;
+      const correctionMs = payload.timings?.correctionMs;
+      const sttEngineUsed: PracticeTimings['sttEngineUsed'] =
+        'audioBlob' in bodyPayload ? payload.sttEngineUsed : 'browser';
+      const sttFallbackReason = payload.sttFallbackReason;
+
+      if ('audioBlob' in bodyPayload) {
+        console.log(
+          `[TIMING] (a1) upload_phone_to_server: ${uploadMs}ms (${audioSizeKb?.toFixed(1)} KB)`
+        );
+        console.log(`[TIMING] (a2) groq_whisper: ${groqWhisperMs}ms`);
+        console.log(`[TIMING] (a3) stt_fallback: ${fallbackMs}ms`);
+        console.log(
+          `[TIMING] STT engine used: ${sttEngineUsed || 'groq'}${sttFallbackReason ? ` (${sttFallbackReason})` : ''}`
+        );
       }
+      if (typeof correctionMs === 'number') {
+        console.log(`[TIMING] (b) groq_correction: ${correctionMs}ms`);
+      }
+
       setTimingsCopied(false);
       setPracticeTimings({
-        transcriptionMs: payload.timings?.transcriptionMs,
-        correctionMs: payload.timings?.correctionMs,
+        uploadMs,
+        groqWhisperMs,
+        fallbackMs,
+        sttEngineUsed,
+        sttFallbackReason,
+        audioSizeKb,
+        correctionMs,
       });
 
       const sentenceTexts = splitCoachingParagraphsToSentences(payload.script);
@@ -1613,8 +1749,12 @@ export default function App() {
 
       let firstAudio: CachedSentenceAudio;
       let firstAudioMs = 0;
+      const firstAudioPromise = fetchSentenceAudio(sentenceTexts[0], resolvedSpeaker, activeSpeed);
+      if (sentenceTexts.length > 1) {
+        void fetchSentenceAudio(sentenceTexts[1], resolvedSpeaker, activeSpeed).catch(() => {});
+      }
       try {
-        firstAudio = await fetchSentenceAudio(sentenceTexts[0], resolvedSpeaker, activeSpeed);
+        firstAudio = await firstAudioPromise;
       } finally {
         console.timeEnd('[TIMING] (c) kokoro_first_audio');
         firstAudioMs = Date.now() - firstAudioStartMs;
@@ -1665,23 +1805,11 @@ export default function App() {
       return;
     }
 
-    setError(null);
-    setShowWebSpeechFallback(false);
-    setSettingsOpen(false);
-    setIsCorrecting(true);
-
-    try {
-      const { audioBase64, mimeType } = await prepareRecordedAudioPayload(audioBlob);
-      await sendPracticePayload({
-        expression: cleanedExpr,
-        speaker,
-        audioBase64,
-        mimeType,
-      });
-    } catch (err) {
-      setIsCorrecting(false);
-      setError(err instanceof Error ? err.message : 'Erreur lors de la correction vocale.');
-    }
+    await sendPracticePayload({
+      expression: cleanedExpr,
+      speaker,
+      audioBlob,
+    });
   };
 
   const startWebSpeechPractice = () => {
@@ -1711,6 +1839,8 @@ export default function App() {
     setError(null);
     setShowWebSpeechFallback(false);
     setSettingsOpen(false);
+    setHistoryOpen(false);
+    setAdminOpen(false);
     clearInterSentenceTimer();
     sequenceAdvanceTokenRef.current += 1;
     if (audioRef.current) {
@@ -1821,6 +1951,8 @@ export default function App() {
     setError(null);
     setShowWebSpeechFallback(false);
     setSettingsOpen(false);
+    setHistoryOpen(false);
+    setAdminOpen(false);
     clearInterSentenceTimer();
     sequenceAdvanceTokenRef.current += 1;
     if (audioRef.current) {
@@ -1841,7 +1973,13 @@ export default function App() {
           },
         });
       } catch {
-        stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({
+            audio: { channelCount: 1 },
+          });
+        } catch {
+          stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        }
       }
       mediaStreamRef.current = stream;
 
@@ -1855,8 +1993,8 @@ export default function App() {
       let recorder: MediaRecorder;
       try {
         recorder = preferredMime
-          ? new MediaRecorder(stream, { mimeType: preferredMime, audioBitsPerSecond: 128000 })
-          : new MediaRecorder(stream, { audioBitsPerSecond: 128000 });
+          ? new MediaRecorder(stream, { mimeType: preferredMime, audioBitsPerSecond: 24000 })
+          : new MediaRecorder(stream, { audioBitsPerSecond: 24000 });
       } catch {
         recorder = preferredMime
           ? new MediaRecorder(stream, { mimeType: preferredMime })
@@ -1955,8 +2093,13 @@ export default function App() {
       recordingTimerRef.current = window.setInterval(() => {
         setRecordingSeconds((prev) => {
           const next = prev + 1;
-          if (next >= 45 && mediaRecorderRef.current?.state === 'recording') {
+          if (next >= 30 && mediaRecorderRef.current?.state === 'recording') {
+            practiceEndAtRef.current = Date.now();
             setIsRecording(false);
+            if (recordingTimerRef.current !== null) {
+              window.clearInterval(recordingTimerRef.current);
+              recordingTimerRef.current = null;
+            }
             mediaRecorderRef.current.stop();
           }
           return next;
@@ -1987,6 +2130,8 @@ export default function App() {
     const uid = authUser?.uid;
     const ids = historyItems.map((item) => item.id);
     setHistoryItems([]);
+    setHistoryConfirmClear(false);
+    setHistoryMenuOpen(false);
     saveLocalHistory(uid, []);
     if (uid && ids.length > 0) {
       void clearCloudPracticeHistory(uid, ids).catch(() => {
@@ -2228,17 +2373,15 @@ export default function App() {
 
     const scheduleNextPlay = (src: string) => {
       clearInterSentenceTimer();
-      interSentenceTimerRef.current = window.setTimeout(() => {
-        interSentenceTimerRef.current = null;
-        if (
-          prefetchSessionRef.current !== sessionId ||
-          sequenceAdvanceTokenRef.current !== advanceToken ||
-          playModeRef.current !== 'sequence'
-        ) {
-          return;
-        }
-        void playAudioSource(src, 'sequence', nextIdx, true);
-      }, 200);
+      setIsAudioLoading(false);
+      if (
+        prefetchSessionRef.current !== sessionId ||
+        sequenceAdvanceTokenRef.current !== advanceToken ||
+        playModeRef.current !== 'sequence'
+      ) {
+        return;
+      }
+      void playAudioSource(src, 'sequence', nextIdx, true);
     };
 
     const nextSentence = list[nextIdx];
@@ -2266,6 +2409,7 @@ export default function App() {
       return;
     }
 
+    setIsAudioLoading(true);
     void fetchSentenceAudio(nextSentence.text, ctx.speaker, currentSpeed)
       .then((fetched) => {
         if (
@@ -2273,12 +2417,14 @@ export default function App() {
           sequenceAdvanceTokenRef.current !== advanceToken ||
           playModeRef.current !== 'sequence'
         ) {
+          setIsAudioLoading(false);
           return;
         }
         attachSentenceAudio(nextIdx, nextSentence.text, fetched, ctx.speaker, currentSpeed);
         scheduleNextPlay(fetched.audioBase64);
       })
       .catch(() => {
+        setIsAudioLoading(false);
         if (
           prefetchSessionRef.current === sessionId &&
           sequenceAdvanceTokenRef.current === advanceToken
@@ -2318,71 +2464,81 @@ export default function App() {
           </div>
 
           {authUser && isAccessApproved && (
-            <div className="flex items-center gap-2 shrink-0">
+            <div className="flex items-center gap-1.5 shrink-0">
               {isAdmin && (
                 <button
                   type="button"
                   onClick={() => {
                     setAdminOpen((prev) => !prev);
                     setSettingsOpen(false);
-                    setKeysOpen(false);
+                    setHistoryOpen(false);
                   }}
+                  aria-label="Administration"
+                  title="Admin"
                   aria-expanded={adminOpen}
                   aria-controls="coach-admin-panel"
-                  className={`min-h-[42px] px-3 rounded-xl border text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
+                  className={`relative min-h-[38px] min-w-[38px] px-2 rounded-xl border text-xs font-semibold flex items-center justify-center gap-1 transition-colors shrink-0 ${
                     adminOpen
                       ? 'border-blue-600 bg-blue-50 text-blue-700'
                       : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
                   }`}
                 >
                   <ShieldCheck className="w-4 h-4 shrink-0" />
-                  <span>
-                    Admin{pendingRequestsCount > 0 ? ` (${pendingRequestsCount})` : ''}
-                  </span>
+                  {pendingRequestsCount > 0 && (
+                    <span className="text-[11px] font-mono tabular-nums text-blue-700">
+                      {pendingRequestsCount}
+                    </span>
+                  )}
                 </button>
               )}
 
               <button
                 type="button"
                 onClick={() => {
-                  setKeysOpen((prev) => !prev);
+                  setHistoryOpen((prev) => !prev);
+                  setHistoryMenuOpen(false);
+                  setHistoryConfirmClear(false);
+                  setConfirmDeleteItemId(null);
                   setSettingsOpen(false);
                   setAdminOpen(false);
                 }}
-                aria-expanded={keysOpen}
-                aria-controls="coach-keys-panel"
-                className={`min-h-[42px] px-3 rounded-xl border text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
-                  keysOpen
+                aria-label="Historique"
+                title="Historique"
+                aria-expanded={historyOpen}
+                aria-controls="coach-history-panel"
+                className={`min-h-[38px] min-w-[38px] rounded-xl border flex items-center justify-center transition-colors shrink-0 ${
+                  historyOpen
                     ? 'border-blue-600 bg-blue-50 text-blue-700'
                     : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
                 }`}
               >
-                <KeyRound className="w-4 h-4 shrink-0" />
-                <span className="hidden sm:inline">Mes clés API</span>
+                <History className="w-4 h-4 shrink-0" />
               </button>
 
               <button
                 type="button"
                 onClick={() => {
                   setSettingsOpen((prev) => !prev);
+                  setHistoryOpen(false);
                   setAdminOpen(false);
-                  setKeysOpen(false);
                 }}
+                aria-label="Paramètres"
+                title="Paramètres"
                 aria-expanded={settingsOpen}
                 aria-controls="coach-settings-panel"
-                className={`min-h-[42px] px-3 rounded-xl border text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
+                className={`relative min-h-[38px] min-w-[38px] rounded-xl border flex items-center justify-center transition-colors shrink-0 ${
                   settingsOpen
                     ? 'border-blue-600 bg-blue-50 text-blue-700'
                     : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
                 }`}
               >
-                {settingsOpen ? (
-                  <X className="w-4 h-4 shrink-0" />
-                ) : (
-                  <SlidersHorizontal className="w-4 h-4 shrink-0" />
+                <Settings className="w-4 h-4 shrink-0" />
+                {keysLoaded && !userKeys.gemini && !userKeys.groq && (
+                  <span
+                    aria-hidden="true"
+                    className="absolute top-1.5 right-1.5 w-1.5 h-1.5 rounded-full bg-amber-500"
+                  />
                 )}
-                <span className="hidden sm:inline">Paramètres · {activeSpeakerOption.name}</span>
-                <span className="sm:hidden">{activeSpeakerOption.name}</span>
               </button>
             </div>
           )}
@@ -2488,105 +2644,154 @@ export default function App() {
           </section>
         ) : (
           <>
-            {keysOpen && (
+            {historyOpen && (
               <section
-                id="coach-keys-panel"
-                aria-label="Mes clés API"
-                className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 space-y-4"
+                id="coach-history-panel"
+                aria-label="Historique"
+                className="bg-white border border-slate-200 rounded-2xl p-5 space-y-4"
               >
-                <div className="space-y-1">
-                  <h2 className="text-sm font-semibold text-slate-900 flex items-center gap-1.5">
-                    <KeyRound className="w-4 h-4 text-blue-600 shrink-0" />
-                    <span>Mes clés API personnelles</span>
-                  </h2>
-                  <p className="text-xs text-slate-500 leading-relaxed">
-                    Chaque compte utilise ses propres clés gratuites : vos limites ne sont jamais partagées avec les autres.
-                    Vos clés ne sont visibles que par vous. Ajoutez au minimum Gemini ou Groq.
-                  </p>
-                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setHistoryOpen(false);
+                      setHistoryMenuOpen(false);
+                      setHistoryConfirmClear(false);
+                      setConfirmDeleteItemId(null);
+                    }}
+                    className="min-h-[40px] -ml-1 px-2.5 rounded-lg flex items-center gap-1.5 text-sm font-semibold text-blue-700 hover:bg-blue-50 transition-colors"
+                  >
+                    <ArrowLeft className="w-4 h-4 shrink-0" />
+                    <span>Retour</span>
+                  </button>
 
-                {!keysLoaded ? (
-                  <div className="flex items-center gap-2 text-xs text-slate-500">
-                    <Loader2 className="w-4 h-4 animate-spin" />
-                    <span>Chargement de vos clés...</span>
-                  </div>
-                ) : (
-                  <div className="space-y-3">
-                    {API_KEY_FIELDS.map((field) => {
-                      const test = keyTests[field.id];
-                      const value = keyDrafts[field.id] || '';
-                      return (
-                        <div key={field.id} className="space-y-1.5">
-                          <label
-                            htmlFor={`key-${field.id}`}
-                            className="text-xs font-semibold text-slate-800 flex items-center gap-1.5 flex-wrap"
-                          >
-                            <span>{field.label}</span>
-                            {field.required && (
-                              <span className="text-[10px] font-medium text-blue-700 bg-blue-50 px-1.5 py-0.5 rounded">
-                                recommandé
-                              </span>
-                            )}
-                          </label>
-                          <div className="flex items-center gap-2">
-                            <input
-                              id={`key-${field.id}`}
-                              type="password"
-                              autoComplete="off"
-                              spellCheck={false}
-                              value={value}
-                              onChange={(e) => {
-                                setKeyDrafts((prev) => ({ ...prev, [field.id]: e.target.value }));
-                                setKeyTests((prev) => ({ ...prev, [field.id]: undefined }));
-                              }}
-                              placeholder="Collez votre clé ici"
-                              className="flex-1 min-w-0 min-h-[42px] px-3 rounded-xl border border-slate-200 bg-white text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500"
-                            />
+                  {historyItems.length > 0 && (
+                    <div className="relative">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setHistoryMenuOpen((prev) => !prev);
+                          setHistoryConfirmClear(false);
+                        }}
+                        aria-label="Options de l'historique"
+                        aria-expanded={historyMenuOpen}
+                        className={`min-h-[34px] min-w-[34px] rounded-lg border flex items-center justify-center transition-colors ${
+                          historyMenuOpen
+                            ? 'border-blue-600 bg-blue-50 text-blue-700'
+                            : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+                        }`}
+                      >
+                        <MoreHorizontal className="w-4 h-4 shrink-0" />
+                      </button>
+
+                      {historyMenuOpen && (
+                        <div className="absolute right-0 mt-1.5 z-20 min-w-[190px] rounded-xl border border-slate-200 bg-white shadow-lg p-2 space-y-2">
+                          {!historyConfirmClear ? (
                             <button
                               type="button"
-                              disabled={!value.trim() || test?.busy}
-                              onClick={() => void handleTestKey(field.id)}
-                              className="min-h-[42px] px-3 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-semibold text-slate-700 disabled:opacity-50 shrink-0"
+                              onClick={() => setHistoryConfirmClear(true)}
+                              className="w-full min-h-[36px] px-2.5 py-1.5 rounded-lg text-left text-xs font-medium text-red-600 hover:bg-red-50 flex items-center gap-2 transition-colors"
                             >
-                              {test?.busy ? <Loader2 className="w-4 h-4 animate-spin" /> : 'Tester'}
+                              <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                              <span>Effacer</span>
+                            </button>
+                          ) : (
+                            <div className="p-1 space-y-2">
+                              <p className="text-xs font-medium text-slate-700">
+                                Effacer tout l’historique ?
+                              </p>
+                              <div className="flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={handleClearHistory}
+                                  className="flex-1 min-h-[34px] px-2.5 py-1 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-semibold transition-colors"
+                                >
+                                  Oui
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setHistoryConfirmClear(false);
+                                    setHistoryMenuOpen(false);
+                                  }}
+                                  className="flex-1 min-h-[34px] px-2.5 py-1 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 text-xs font-medium transition-colors"
+                                >
+                                  Annuler
+                                </button>
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
+                  <History className="w-4 h-4 text-slate-500 shrink-0" />
+                  <span>{historyItems.length}</span>
+                </div>
+
+                {historyItems.length === 0 ? (
+                  <p className="text-xs text-slate-500">
+                    Aucun mot ou expression pratiqué pour le moment.
+                  </p>
+                ) : (
+                  <ul className="space-y-1.5 max-h-80 overflow-y-auto">
+                    {historyItems.map((item) => (
+                      <li
+                        key={item.id}
+                        className="flex items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2"
+                      >
+                        <button
+                          type="button"
+                          disabled={isLoading || loadingSentenceIndex !== null}
+                          onClick={() => void startExpressionLesson(item.expression)}
+                          className="flex-1 min-w-0 text-left flex items-center justify-between gap-2 text-sm text-slate-800 hover:text-blue-700 disabled:opacity-50"
+                        >
+                          <span className="truncate font-medium">{item.expression}</span>
+                          {item.practiceCount > 1 && (
+                            <span className="text-[11px] font-mono tabular-nums text-slate-500 shrink-0">
+                              {item.practiceCount}×
+                            </span>
+                          )}
+                        </button>
+
+                        {confirmDeleteItemId === item.id ? (
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                handleDeleteHistoryItem(item.id);
+                                setConfirmDeleteItemId(null);
+                              }}
+                              aria-label={`Confirmer la suppression de ${item.expression}`}
+                              className="min-h-[32px] px-2.5 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-semibold transition-colors"
+                            >
+                              Oui
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteItemId(null)}
+                              aria-label="Annuler"
+                              className="min-h-[32px] px-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-600 text-xs font-medium transition-colors"
+                            >
+                              Non
                             </button>
                           </div>
-                          {test?.message && (
-                            <p className={`text-xs ${test.ok ? 'text-emerald-700' : 'text-red-600'}`}>
-                              {test.ok ? '✅' : '❌'} {test.message}
-                            </p>
-                          )}
-                          <p className="text-[11px] text-slate-500 leading-relaxed">
-                            {field.hint} Clé gratuite :{' '}
-                            <a
-                              href={field.url}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="text-blue-700 underline"
-                            >
-                              {field.urlLabel}
-                            </a>
-                          </p>
-                        </div>
-                      );
-                    })}
-
-                    {keysMessage && (
-                      <p className="text-xs font-medium text-slate-700 bg-slate-50 border border-slate-200 rounded-xl px-3 py-2">
-                        {keysMessage}
-                      </p>
-                    )}
-
-                    <button
-                      type="button"
-                      disabled={keysSaving}
-                      onClick={() => void handleSaveKeys()}
-                      className="w-full min-h-[44px] px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold flex items-center justify-center gap-2 disabled:opacity-50"
-                    >
-                      {keysSaving ? <Loader2 className="w-4 h-4 animate-spin" /> : <Check className="w-4 h-4" />}
-                      <span>Enregistrer mes clés</span>
-                    </button>
-                  </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteItemId(item.id)}
+                            aria-label={`Supprimer ${item.expression}`}
+                            className="min-h-[32px] min-w-[32px] rounded-lg text-slate-400 hover:text-red-600 hover:bg-red-50 flex items-center justify-center shrink-0"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
                 )}
               </section>
             )}
@@ -2597,6 +2802,15 @@ export default function App() {
                 aria-label="Panneau d'administration"
                 className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 space-y-4"
               >
+                <button
+                  type="button"
+                  onClick={() => setAdminOpen(false)}
+                  className="min-h-[40px] -ml-1 px-2.5 rounded-lg flex items-center gap-1.5 text-sm font-semibold text-blue-700 hover:bg-blue-50 transition-colors"
+                >
+                  <ArrowLeft className="w-4 h-4 shrink-0" />
+                  <span>Retour</span>
+                </button>
+
                 <div className="flex items-center justify-between gap-2 flex-wrap">
                   <div className="min-w-0">
                     <h2 className="text-sm font-semibold text-slate-900 flex items-center gap-1.5">
@@ -2693,34 +2907,185 @@ export default function App() {
             {settingsOpen && (
               <section
                 id="coach-settings-panel"
-                aria-label="Paramètres de la voix"
+                aria-label="Paramètres"
                 className="bg-white border border-slate-200 rounded-2xl p-5 space-y-4"
               >
-                <button
-                  type="button"
-                  onClick={() => setSettingsOpen(false)}
-                  className="min-h-[40px] -ml-1 px-2.5 rounded-lg flex items-center gap-1.5 text-sm font-semibold text-blue-700 hover:bg-blue-50 transition-colors"
-                >
-                  <ArrowLeft className="w-4 h-4 shrink-0" />
-                  <span>Retour</span>
-                </button>
-
                 <div className="flex items-center justify-between gap-2">
-                  <h2 className="text-sm font-semibold text-slate-900">
-                    Voix du coach
-                  </h2>
-                  <span className="text-xs text-slate-500">Kokoro · Edge · Aura-2</span>
+                  <button
+                    type="button"
+                    onClick={() => setSettingsOpen(false)}
+                    className="min-h-[40px] -ml-1 px-2.5 rounded-lg flex items-center gap-1.5 text-sm font-semibold text-blue-700 hover:bg-blue-50 transition-colors"
+                  >
+                    <ArrowLeft className="w-4 h-4 shrink-0" />
+                    <span>Retour</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={authBusy}
+                    onClick={() => void handleGoogleSyncToggle()}
+                    className="min-h-[34px] max-w-[200px] px-2.5 py-1 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-medium text-slate-700 flex items-center gap-1.5 whitespace-nowrap disabled:opacity-50"
+                  >
+                    <LogOut className="w-3.5 h-3.5 shrink-0" />
+                    <span className="truncate">{authUser.email || 'Compte'} · Quitter</span>
+                  </button>
                 </div>
+
+                <div
+                  role="tablist"
+                  aria-label="Catégories de paramètres"
+                  className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-xl"
+                >
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={settingsTab === 'voice'}
+                    onClick={() => setSettingsTab('voice')}
+                    className={`min-h-[40px] px-3 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors ${
+                      settingsTab === 'voice'
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    <SlidersHorizontal className="w-3.5 h-3.5 shrink-0" />
+                    <span>Paramètres voix</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={settingsTab === 'keys'}
+                    onClick={() => setSettingsTab('keys')}
+                    className={`min-h-[40px] px-3 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors ${
+                      settingsTab === 'keys'
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    <KeyRound className="w-3.5 h-3.5 shrink-0" />
+                    <span>Mes clés</span>
+                    {keysLoaded && !userKeys.gemini && !userKeys.groq && (
+                      <span
+                        aria-hidden="true"
+                        className="w-1.5 h-1.5 rounded-full bg-amber-500 shrink-0"
+                      />
+                    )}
+                  </button>
+                </div>
+
+                {settingsTab === 'keys' ? (
+                  <div className="space-y-4">
+                    <div className="space-y-1">
+                      <h2 className="text-sm font-semibold text-slate-900">
+                        Mes clés API personnelles
+                      </h2>
+                      <p className="text-xs text-slate-500 leading-relaxed">
+                        Chaque compte utilise ses propres clés gratuites : vos limites ne sont jamais partagées avec les autres.
+                        Vos clés ne sont visibles que par vous. Ajoutez au minimum ROOD ou KALHALHA.
+                      </p>
+                    </div>
+
+                    {!keysLoaded ? (
+                      <div className="flex items-center gap-2 text-xs text-slate-500">
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                        <span>Chargement de vos clés...</span>
+                      </div>
+                    ) : (
+                      <div className="space-y-3">
+                        {API_KEY_FIELDS.map((field) => {
+                          const test = keyTests[field.id];
+                          const value = keyDrafts[field.id] || '';
+                          return (
+                            <div key={field.id} className="space-y-1.5">
+                              <label
+                                htmlFor={`key-${field.id}`}
+                                className="text-xs font-semibold text-slate-800 flex items-center gap-1.5 flex-wrap"
+                              >
+                                <span>{field.label}</span>
+                                {field.required && (
+                                  <span className="text-[10px] font-medium text-blue-700 bg-blue-50 px-1.5 py-0.5 rounded">
+                                    recommandé
+                                  </span>
+                                )}
+                              </label>
+                              <div className="flex items-center gap-2">
+                                <input
+                                  id={`key-${field.id}`}
+                                  type="password"
+                                  autoComplete="off"
+                                  spellCheck={false}
+                                  value={value}
+                                  onChange={(e) => {
+                                    setKeyDrafts((prev) => ({ ...prev, [field.id]: e.target.value }));
+                                    setKeyTests((prev) => ({ ...prev, [field.id]: undefined }));
+                                  }}
+                                  placeholder="Collez votre clé ici"
+                                  className="flex-1 min-w-0 min-h-[42px] px-3 rounded-xl border border-slate-200 bg-white text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                                />
+                                <button
+                                  type="button"
+                                  disabled={!value.trim() || test?.busy}
+                                  onClick={() => void handleTestKey(field.id)}
+                                  className="min-h-[42px] px-3 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-semibold text-slate-700 disabled:opacity-50 shrink-0"
+                                >
+                                  {test?.busy ? <Loader2 className="w-4 h-4 animate-spin" /> : 'Tester'}
+                                </button>
+                              </div>
+                              {test?.message && (
+                                <p className={`text-xs ${test.ok ? 'text-emerald-700' : 'text-red-600'}`}>
+                                  {test.ok ? '✅' : '❌'} {test.message}
+                                </p>
+                              )}
+                              <p className="text-[11px] text-slate-500 leading-relaxed">
+                                {field.hint} Clé gratuite :{' '}
+                                <a
+                                  href={field.url}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="text-blue-700 underline"
+                                >
+                                  {field.urlLabel}
+                                </a>
+                              </p>
+                            </div>
+                          );
+                        })}
+
+                        {keysMessage && (
+                          <p className="text-xs font-medium text-slate-700 bg-slate-50 border border-slate-200 rounded-xl px-3 py-2">
+                            {keysMessage}
+                          </p>
+                        )}
+
+                        <button
+                          type="button"
+                          disabled={keysSaving}
+                          onClick={() => void handleSaveKeys()}
+                          className="w-full min-h-[44px] px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold flex items-center justify-center gap-2 disabled:opacity-50"
+                        >
+                          {keysSaving ? <Loader2 className="w-4 h-4 animate-spin" /> : <Check className="w-4 h-4" />}
+                          <span>Enregistrer mes clés</span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <div className="space-y-4">
+                    <div className="flex items-center justify-between gap-2">
+                      <h2 className="text-sm font-semibold text-slate-900">
+                        Voix du coach
+                      </h2>
+                    </div>
 
             <div className="space-y-2">
               <label
-                htmlFor="deepgram-voice-select"
+                htmlFor="coach-voice-select"
                 className="block text-xs font-medium text-slate-700"
               >
                 Sélectionner une voix anglaise
               </label>
               <select
-                id="deepgram-voice-select"
+                id="coach-voice-select"
                 disabled={isLoading}
                 value={speaker}
                 onChange={(e) => setSpeaker(e.target.value as CoachSpeakerId)}
@@ -2728,7 +3093,7 @@ export default function App() {
               >
                 {SPEAKER_OPTIONS.map((opt) => (
                   <option key={opt.id} value={opt.id}>
-                    {opt.name} — {opt.tag}, {opt.description} ({opt.id})
+                    {opt.name} — {opt.tag}, {opt.description}
                   </option>
                 ))}
               </select>
@@ -2737,39 +3102,8 @@ export default function App() {
               </p>
             </div>
 
-            {(enginePrefs.auto || enginePrefs.voice === 'edge-neural') && (
-              <div className="space-y-2">
-                <label htmlFor="edge-voice-select" className="block text-xs font-medium text-slate-700">
-                  Voix Edge
-                </label>
-                <select
-                  id="edge-voice-select"
-                  disabled={isLoading}
-                  value={enginePrefs.preferredEdgeVoice}
-                  onChange={(e) => updateEnginePrefs({ preferredEdgeVoice: e.target.value })}
-                  className="w-full min-h-[46px] rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-sm font-medium text-slate-900 focus:bg-white focus:border-blue-600 focus:outline-none disabled:opacity-50"
-                >
-                  {EDGE_VOICE_OPTIONS.map((opt) => (
-                    <option key={opt.id} value={opt.id}>
-                      {opt.name} — {opt.tag}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            )}
-
             <div className="space-y-3 border-t border-slate-100 pt-4">
-              <div className="flex items-center justify-between gap-3">
-                <div className="min-w-0">
-                  <h3 className="text-xs font-semibold text-slate-900">
-                    Moteurs IA (Cerveau &amp; Voix)
-                  </h3>
-                  <p className="text-[11px] text-slate-500 leading-relaxed">
-                    {enginePrefs.auto
-                      ? 'Automatique : Gemini → Groq pour le cerveau ; Edge → Deepgram → Kokoro pour la voix.'
-                      : 'Manuel : seuls les moteurs choisis ci-dessous sont utilisés.'}
-                  </p>
-                </div>
+              <div className="flex items-center justify-end">
                 <button
                   type="button"
                   role="switch"
@@ -2787,12 +3121,12 @@ export default function App() {
 
               <div className={enginePrefs.auto ? 'opacity-50' : ''}>
                 <span className="block text-xs font-medium text-slate-700 mb-1.5">
-                  Cerveau (explications et corrections)
+                  JELOVE-US
                 </span>
                 <div
                   role="radiogroup"
-                  aria-label="Cerveau"
-                  className="grid grid-cols-3 gap-1 p-1 bg-slate-100 rounded-xl"
+                  aria-label="JELOVE-US"
+                  className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-xl"
                 >
                   {BRAIN_OPTIONS.map((opt) => {
                     const selected = !enginePrefs.auto && enginePrefs.brain === opt.id;
@@ -2811,9 +3145,11 @@ export default function App() {
                         }`}
                       >
                         <span className="block font-semibold">{opt.name}</span>
-                        <span className={`block text-[10px] ${missing ? 'text-amber-600' : 'text-slate-500'}`}>
-                          {missing ? 'clé manquante' : opt.hint}
-                        </span>
+                        {missing && (
+                          <span className="block text-[10px] text-amber-600">
+                            clé manquante
+                          </span>
+                        )}
                       </button>
                     );
                   })}
@@ -2822,16 +3158,15 @@ export default function App() {
 
               <div className={enginePrefs.auto ? 'opacity-50' : ''}>
                 <span className="block text-xs font-medium text-slate-700 mb-1.5">
-                  Voix (lecture audio)
+                  FED
                 </span>
                 <div
                   role="radiogroup"
-                  aria-label="Voix"
+                  aria-label="FED"
                   className="grid grid-cols-3 gap-1 p-1 bg-slate-100 rounded-xl"
                 >
                   {VOICE_OPTIONS.map((opt) => {
                     const selected = !enginePrefs.auto && enginePrefs.voice === opt.id;
-                    const missing = opt.key !== null && !userKeys[opt.key];
                     return (
                       <button
                         key={opt.id}
@@ -2839,16 +3174,13 @@ export default function App() {
                         role="radio"
                         aria-checked={selected}
                         onClick={() => updateEnginePrefs({ auto: false, voice: opt.id })}
-                        className={`min-h-[52px] px-1.5 rounded-lg text-xs font-medium transition-colors ${
+                        className={`min-h-[44px] px-1.5 rounded-lg text-xs font-medium transition-colors ${
                           selected
                             ? 'bg-white text-slate-900 shadow-xs'
                             : 'text-slate-600 hover:text-slate-900'
                         }`}
                       >
                         <span className="block font-semibold">{opt.name}</span>
-                        <span className={`block text-[10px] ${missing ? 'text-amber-600' : 'text-slate-500'}`}>
-                          {missing ? 'clé manquante' : opt.hint}
-                        </span>
                       </button>
                     );
                   })}
@@ -2932,94 +3264,13 @@ export default function App() {
               </div>
             </div>
 
-            <div className="space-y-3 border-t border-slate-100 pt-4">
-              <div className="flex items-center justify-between gap-2 flex-wrap">
-                <button
-                  type="button"
-                  aria-expanded={showHistory}
-                  onClick={() => setShowHistory((prev) => !prev)}
-                  className="min-h-[36px] flex items-center gap-2 text-left text-xs font-semibold text-slate-800 hover:text-blue-600 transition-colors"
-                >
-                  <History className="w-4 h-4 text-slate-500 shrink-0" />
-                  <span>Historique ({historyItems.length})</span>
-                  {showHistory ? (
-                    <ChevronUp className="w-4 h-4 text-slate-400 shrink-0" />
-                  ) : (
-                    <ChevronDown className="w-4 h-4 text-slate-400 shrink-0" />
-                  )}
-                </button>
-
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    disabled={authBusy}
-                    onClick={() => void handleGoogleSyncToggle()}
-                    className="min-h-[34px] max-w-[210px] px-2.5 py-1 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-medium text-slate-700 flex items-center gap-1.5 whitespace-nowrap disabled:opacity-50"
-                  >
-                    <LogOut className="w-3.5 h-3.5 shrink-0" />
-                    <span className="truncate">{authUser.email || 'Compte'} · Quitter</span>
-                  </button>
-
-                  {showHistory && historyItems.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={handleClearHistory}
-                      aria-label="Effacer tout l'historique"
-                      className="min-h-[34px] px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-red-50 hover:text-red-700 hover:border-red-200 text-xs font-medium text-slate-600 flex items-center gap-1 whitespace-nowrap"
-                    >
-                      <Trash2 className="w-3.5 h-3.5 shrink-0" />
-                      <span>Effacer</span>
-                    </button>
-                  )}
-                </div>
-              </div>
-
-              {showHistory && (
-                historyItems.length === 0 ? (
-                  <p className="text-xs text-slate-500">
-                    Aucun mot ou expression pratiqué pour le moment.
-                  </p>
-                ) : (
-                  <ul className="space-y-1.5 max-h-56 overflow-y-auto">
-                    {historyItems.map((item) => (
-                      <li
-                        key={item.id}
-                        className="flex items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2"
-                      >
-                        <button
-                          type="button"
-                          disabled={isLoading || loadingSentenceIndex !== null}
-                          onClick={() => void startExpressionLesson(item.expression)}
-                          className="flex-1 min-w-0 text-left flex items-center justify-between gap-2 text-sm text-slate-800 hover:text-blue-700 disabled:opacity-50"
-                        >
-                          <span className="truncate font-medium">{item.expression}</span>
-                          {item.practiceCount > 1 && (
-                            <span className="text-[11px] font-mono tabular-nums text-slate-500 shrink-0">
-                              {item.practiceCount}×
-                            </span>
-                          )}
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={() => handleDeleteHistoryItem(item.id)}
-                          aria-label={`Supprimer ${item.expression}`}
-                          className="min-h-[32px] min-w-[32px] rounded-lg text-slate-400 hover:text-red-600 hover:bg-red-50 flex items-center justify-center shrink-0"
-                        >
-                          <X className="w-3.5 h-3.5" />
-                        </button>
-                      </li>
-                    ))}
-                  </ul>
-                )
-              )}
-            </div>
-
-          </section>
-        )}
+                  </div>
+                )}
+              </section>
+            )}
 
         {/* BLOC 1 : Saisie et pratique orale avec correction audio */}
-        {!settingsOpen && (
+        {!settingsOpen && !historyOpen && !adminOpen && (
         <section
           aria-label="Pratiquer à l'oral"
           className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6 space-y-3"
@@ -3132,7 +3383,7 @@ export default function App() {
         )}
 
         {/* BLOC 2 : Lecteur audio du coach (explication ou correction vocale) */}
-        {sentences.length > 0 && (
+        {!adminOpen && sentences.length > 0 && (
           <section
             aria-label="Lecteur audio du coach"
             className="w-full min-w-0 overflow-hidden bg-white border border-slate-200 rounded-2xl p-4 sm:p-5 space-y-3"
@@ -3140,14 +3391,11 @@ export default function App() {
             <div className="min-w-0 space-y-1">
               <h2 className="text-xs font-medium text-slate-500 truncate">
                 {loadedSessionType === 'correction' ? 'Correction · ' : ''}
-                {loadedEngine === 'edge-neural'
-                  ? EDGE_VOICE_OPTIONS.find((o) => o.id === enginePrefs.preferredEdgeVoice)?.name
-                  : loadedSpeakerOption.name}{' '}
-                ({formatVoiceEngineLabel(loadedEngine)}) · {formatPlaybackRate(playbackRate)}
+                {loadedSpeakerOption.name} ({formatVoiceEngineLabel(loadedEngine)}) · {formatPlaybackRate(playbackRate)}
               </h2>
               {loadedExpression && (
                 <p className="font-display text-lg sm:text-xl font-semibold text-slate-900 leading-snug break-words">
-                  “<StressText text={loadedExpression} marks={stressMarks} />”
+                  “{loadedExpression}”
                 </p>
               )}
             </div>
@@ -3240,10 +3488,6 @@ export default function App() {
                     Votre réponse : « {loadedStudentTranscript} »
                   </p>
                 )}
-                <p className="text-xs text-slate-500">
-                  <span className="font-bold text-blue-700 underline decoration-2 underline-offset-4">Souligné</span>{' '}
-                  = syllabe accentuée : dites-la plus fort et plus longtemps.
-                </p>
                 <ul className="space-y-2">
                     {sentences.map((sentence, idx) => {
                       const isActive = activeIndex === idx;
@@ -3261,7 +3505,7 @@ export default function App() {
                           }`}
                         >
                           <p className="text-sm leading-relaxed text-slate-800 flex-1 min-w-0 break-words">
-                            <StressText text={sentence.text} marks={stressMarks} />
+                            {sentence.text}
                           </p>
 
                           <button
@@ -3326,9 +3570,12 @@ export default function App() {
                 type="button"
                 onClick={() => {
                   const lines = [
-                    `(a) Groq transcription: ${typeof practiceTimings.transcriptionMs === 'number' ? `${practiceTimings.transcriptionMs} ms` : '—'}`,
-                    `(b) Groq correction: ${typeof practiceTimings.correctionMs === 'number' ? `${practiceTimings.correctionMs} ms` : '—'}`,
-                    `(c) Kokoro first audio: ${typeof practiceTimings.firstAudioMs === 'number' ? `${practiceTimings.firstAudioMs} ms` : '—'}`,
+                    `(a1) Upload (phone -> server): ${typeof practiceTimings.uploadMs === 'number' ? `${practiceTimings.uploadMs} ms${typeof practiceTimings.audioSizeKb === 'number' ? ` (${practiceTimings.audioSizeKb.toFixed(1)} KB)` : ''}` : '—'}`,
+                    `(a2) KALHALHA STT: ${typeof practiceTimings.groqWhisperMs === 'number' ? `${practiceTimings.groqWhisperMs} ms` : '—'}`,
+                    `(a3) Fallback: ${typeof practiceTimings.fallbackMs === 'number' ? `${practiceTimings.fallbackMs} ms` : '—'}`,
+                    `STT engine used: ${practiceTimings.sttEngineUsed === 'groq' ? 'KALHALHA' : practiceTimings.sttEngineUsed === 'gemini' ? 'ROOD' : practiceTimings.sttEngineUsed || '—'}${practiceTimings.sttFallbackReason ? ` (${practiceTimings.sttFallbackReason})` : ''}`,
+                    `(b) KALHALHA correction: ${typeof practiceTimings.correctionMs === 'number' ? `${practiceTimings.correctionMs} ms` : '—'}`,
+                    `(c) WENDEL first audio: ${typeof practiceTimings.firstAudioMs === 'number' ? `${practiceTimings.firstAudioMs} ms` : '—'}`,
                     `(d) Total until first audio plays: ${typeof practiceTimings.totalMs === 'number' ? `${practiceTimings.totalMs} ms` : '—'}`,
                   ].join('\n');
                   const finishCopy = () => {
@@ -3382,29 +3629,54 @@ export default function App() {
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-xs font-mono tabular-nums text-slate-600">
               <p>
-                (a) Groq transcription:{' '}
-                {typeof practiceTimings.transcriptionMs === 'number'
-                  ? `${practiceTimings.transcriptionMs} ms`
+                (a1) Upload (phone -&gt; server):{' '}
+                {typeof practiceTimings.uploadMs === 'number'
+                  ? `${practiceTimings.uploadMs} ms${typeof practiceTimings.audioSizeKb === 'number' ? ` (${practiceTimings.audioSizeKb.toFixed(1)} KB)` : ''}`
                   : '...'}
               </p>
               <p>
-                (b) Groq correction:{' '}
+                (a2) KALHALHA STT:{' '}
+                {typeof practiceTimings.groqWhisperMs === 'number'
+                  ? `${practiceTimings.groqWhisperMs} ms`
+                  : '...'}
+              </p>
+              <p>
+                (a3) Fallback:{' '}
+                {typeof practiceTimings.fallbackMs === 'number'
+                  ? `${practiceTimings.fallbackMs} ms`
+                  : '...'}
+              </p>
+              <p>
+                STT engine used:{' '}
+                {practiceTimings.sttEngineUsed === 'groq'
+                  ? 'KALHALHA'
+                  : practiceTimings.sttEngineUsed === 'gemini'
+                    ? 'ROOD'
+                    : practiceTimings.sttEngineUsed || '...'}
+              </p>
+              <p>
+                (b) KALHALHA correction:{' '}
                 {typeof practiceTimings.correctionMs === 'number'
                   ? `${practiceTimings.correctionMs} ms`
                   : '...'}
               </p>
               <p>
-                (c) Kokoro first audio:{' '}
+                (c) WENDEL first audio:{' '}
                 {typeof practiceTimings.firstAudioMs === 'number'
                   ? `${practiceTimings.firstAudioMs} ms`
                   : '...'}
               </p>
-              <p>
+              <p className="sm:col-span-2">
                 (d) Total until first audio plays:{' '}
                 {typeof practiceTimings.totalMs === 'number'
                   ? `${practiceTimings.totalMs} ms`
                   : '...'}
               </p>
+              {practiceTimings.sttFallbackReason && (
+                <p className="sm:col-span-2 text-amber-700">
+                  Fallback trigger: {practiceTimings.sttFallbackReason}
+                </p>
+              )}
             </div>
           </section>
         )}
@@ -3412,30 +3684,48 @@ export default function App() {
         )}
       </main>
 
-      <audio
-        ref={audioRef}
-        playsInline
-        preload="auto"
-        className="hidden"
-        onLoadedMetadata={(e) => {
-          const el = e.currentTarget;
-          el.playbackRate = playbackRateRef.current;
-          setDuration(Number.isFinite(el.duration) ? el.duration : 0);
-        }}
-        onPlay={(e) => {
-          e.currentTarget.playbackRate = playbackRateRef.current;
-        }}
-        onTimeUpdate={(e) => {
-          setCurrentTime(e.currentTarget.currentTime);
-        }}
-        onEnded={handleAudioEnded}
-        onError={() => {
-          if (audioRef.current?.getAttribute('src')) {
-            setIsPlaying(false);
-            setError('Erreur lors de la lecture de cet extrait audio.');
-          }
-        }}
-      />
+      {([0, 1] as const).map((slot) => (
+        <audio
+          key={slot}
+          data-slot={slot}
+          ref={(el) => {
+            if (slot === 0) {
+              audioSlot0Ref.current = el;
+              if (activeSlotRef.current === 0) audioRef.current = el;
+            } else {
+              audioSlot1Ref.current = el;
+              if (activeSlotRef.current === 1) audioRef.current = el;
+            }
+          }}
+          playsInline
+          preload="auto"
+          className="hidden"
+          onLoadedMetadata={(e) => {
+            if (Number(e.currentTarget.dataset.slot) !== activeSlotRef.current) return;
+            const el = e.currentTarget;
+            el.playbackRate = playbackRateRef.current;
+            setDuration(Number.isFinite(el.duration) ? el.duration : 0);
+          }}
+          onPlay={(e) => {
+            e.currentTarget.playbackRate = playbackRateRef.current;
+          }}
+          onTimeUpdate={(e) => {
+            if (Number(e.currentTarget.dataset.slot) !== activeSlotRef.current) return;
+            setCurrentTime(e.currentTarget.currentTime);
+          }}
+          onEnded={(e) => {
+            if (Number(e.currentTarget.dataset.slot) !== activeSlotRef.current) return;
+            handleAudioEnded();
+          }}
+          onError={(e) => {
+            if (Number(e.currentTarget.dataset.slot) !== activeSlotRef.current) return;
+            if (e.currentTarget.getAttribute('src')) {
+              setIsPlaying(false);
+              setError('Erreur lors de la lecture de cet extrait audio.');
+            }
+          }}
+        />
+      ))}
     </div>
   );
 }

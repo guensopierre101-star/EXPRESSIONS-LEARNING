@@ -3,16 +3,16 @@ import type { NextFunction, Request, Response } from 'express';
 import { ALLOWED_EDGE_VOICES, DEFAULT_EDGE_VOICE } from './edgeTts.ts';
 import type { EdgeVoiceId } from './edgeTts.ts';
 
-export type ApiKeyService = 'gemini' | 'groq' | 'deepgram' | 'nvidia';
+export type ApiKeyService = 'gemini' | 'groq';
 export type RequestApiKeys = Partial<Record<ApiKeyService, string>>;
 
 /** Moteur « Cerveau » (texte) et « Voix » choisis par l'utilisateur. 'auto' = ordre de secours automatique. */
-export type BrainEngine = 'auto' | 'groq' | 'gemini' | 'nvidia';
+export type BrainEngine = 'auto' | 'groq' | 'gemini';
 export type VoiceEngineChoice =
   | 'auto'
-  | 'kokoro'
+  | 'supertonic-3'
   | 'edge-neural'
-  | 'deepgram-aura-2';
+  | 'kokoro';
 
 interface RequestContext {
   keys: RequestApiKeys;
@@ -21,26 +21,22 @@ interface RequestContext {
   edgeVoice: EdgeVoiceId;
 }
 
-const BRAIN_VALUES: readonly BrainEngine[] = ['auto', 'groq', 'gemini', 'nvidia'];
+const BRAIN_VALUES: readonly BrainEngine[] = ['auto', 'groq', 'gemini'];
 const VOICE_VALUES: readonly VoiceEngineChoice[] = [
   'auto',
-  'kokoro',
+  'supertonic-3',
   'edge-neural',
-  'deepgram-aura-2',
+  'kokoro',
 ];
 
 export const API_KEY_SERVICES: readonly ApiKeyService[] = [
   'gemini',
   'groq',
-  'deepgram',
-  'nvidia',
 ];
 
 const KEY_HEADERS: Record<ApiKeyService, string> = {
   gemini: 'x-user-gemini-key',
   groq: 'x-user-groq-key',
-  deepgram: 'x-user-deepgram-key',
-  nvidia: 'x-user-nvidia-key',
 };
 
 /**

@@ -10,36 +10,38 @@ import {
   synthesizeEdgeCoachLesson,
   synthesizeEdgeSpeech,
 } from './edgeTts.ts';
+import type { EdgeVoiceId } from './edgeTts.ts';
 import {
-  resolveDeepgramSpeaker,
+  resolveCoachSpeaker,
   stripBracketedTags,
-  synthesizeWithDeepgramAura2,
-} from './deepgramTts.ts';
-import type { DeepgramCoachSpeaker } from './deepgramTts.ts';
-import { synthesizeWithKokoroTts } from './kokoroTts.ts';
+} from './coachSpeechUtils.ts';
+import type { CoachVoiceSpeaker } from './coachSpeechUtils.ts';
+import { KOKORO_PAUSED, synthesizeWithKokoroTts } from './kokoroTts.ts';
+import { resolveSupertonicVoice, synthesizeWithSupertonic3 } from './supertonicTts.ts';
 import {
   ALLOW_SERVER_KEYS,
   brainAllows,
   getPreferredBrain,
   getPreferredVoice,
-  getPreferredEdgeVoice,
   getRequestKey,
   sanitizeUserKey,
   withUserKeys,
 } from './userKeys.ts';
 import type { ApiKeyService } from './userKeys.ts';
-import { findStressMarks } from './stress.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
 const GROQ_API_BASE = 'https://api.groq.com/openai/v1';
-const NVIDIA_API_BASE = 'https://integrate.api.nvidia.com/v1';
-const NVIDIA_NIM_MODELS = ['deepseek-ai/deepseek-v3.2', 'meta/llama-3.1-8b-instruct'] as const;
 const GEMINI_LITE_MODEL = 'gemini-3.5-flash-lite';
+const GEMINI_FALLBACK_MODELS = [
+  GEMINI_LITE_MODEL,
+  'gemini-2.5-flash-lite',
+  'gemini-2.5-flash',
+] as const;
 
-type CoachVoiceEngine = 'kokoro' | 'edge-neural' | 'deepgram-aura-2';
+type CoachVoiceEngine = 'supertonic-3' | 'edge-neural' | 'kokoro';
 
 interface CoachSentenceItem {
   text: string;
@@ -49,7 +51,7 @@ interface CoachSentenceItem {
 
 interface CachedCoachPayload {
   engine: CoachVoiceEngine;
-  speaker: DeepgramCoachSpeaker;
+  speaker: CoachVoiceSpeaker;
   voiceModel?: string;
   fullAudioBase64?: string;
   fullMimeType?: string;
@@ -59,7 +61,7 @@ interface CachedCoachPayload {
 interface CachedTtsPayload {
   audioBase64: string;
   mimeType: string;
-  speaker: DeepgramCoachSpeaker;
+  speaker: CoachVoiceSpeaker;
   voiceModel?: string;
   engine: CoachVoiceEngine;
 }
@@ -106,26 +108,6 @@ function getGeminiApiKey(): string | null {
   return null;
 }
 
-function getNvidiaApiKey(): string | null {
-  const ownKey = getRequestKey('nvidia');
-  if (ownKey) return ownKey;
-  if (!ALLOW_SERVER_KEYS) return null;
-  const candidates = [
-    process.env.NVIDIA_API_KEY,
-    process.env.NVIDIA_NIM_API_KEY,
-    process.env.NVAPI_KEY,
-  ];
-  for (const candidate of candidates) {
-    if (!candidate) continue;
-    let cleaned = candidate.trim().replace(/^["']|["']$/g, '').trim();
-    cleaned = cleaned.replace(/^(NVIDIA_API_KEY|NVIDIA_NIM_API_KEY|NVAPI_KEY)\s*=\s*/i, '');
-    cleaned = cleaned.replace(/^Bearer\s+/i, '');
-    cleaned = cleaned.replace(/^["']|["']$/g, '').replace(/\s+/g, '');
-    if (cleaned.length > 0) return cleaned;
-  }
-  return null;
-}
-
 type GeminiClients = { ai: GoogleGenAI };
 const MAX_GEMINI_CLIENTS = 40;
 const geminiClientsByKey = new Map<string, GeminiClients>();
@@ -151,9 +133,8 @@ function getGeminiClients(): GeminiClients | null {
 }
 
 const BRAIN_LABELS: Record<string, string> = {
-  groq: 'Groq',
-  gemini: 'Gemini',
-  nvidia: 'NVIDIA NIM',
+  groq: 'KALHALHA',
+  gemini: 'ROOD',
 };
 
 /** Message clair quand l'utilisateur a choisi un moteur précis qui ne répond pas ou n'a pas de clé. */
@@ -165,9 +146,12 @@ function manualBrainHint(): string | null {
 
 function getVoiceOrder(): CoachVoiceEngine[] {
   const pref = getPreferredVoice();
-  return pref === 'auto'
-    ? ['edge-neural', 'deepgram-aura-2', 'kokoro']
-    : [pref];
+  if (pref === 'auto') {
+    return KOKORO_PAUSED
+      ? ['supertonic-3', 'edge-neural']
+      : ['supertonic-3', 'edge-neural', 'kokoro'];
+  }
+  return [pref];
 }
 
 function isRateLimitError(err: unknown): boolean {
@@ -180,60 +164,92 @@ function sanitizeText(input: unknown, maxLen: number): string {
   return input.replace(/[\u0000-\u001F\u007F]/g, ' ').trim().slice(0, maxLen);
 }
 
-/** Mots avant lesquels on peut respirer dans une phrase longue. */
-const PAUSE_WORDS = new Set(['and', 'or', 'but', 'because', 'so', 'when', 'while', 'who', 'which', 'without', 'before', 'after', 'if', 'until', 'to']);
-/** « want to », « forced to »… : on ne coupe pas entre ces mots et « to ». */
-const NO_PAUSE_BEFORE_TO = new Set(['want', 'wants', 'wanted', 'need', 'needs', 'needed', 'going', 'have', 'has', 'had', 'like', 'likes', 'try', 'tries', 'tried', 'trying', 'used', 'able', 'forced', 'how', 'what', 'forward', 'about', 'ready', 'easy', 'difficult', 'happy', 'it', 'them', 'him', 'her', 'me', 'you', 'us', 'talk', 'talking', 'listen', 'go', 'goes', 'went', 'get', 'got', 'give', 'gave', 'begin', 'start', 'started', 'decide', 'decided', 'learn', 'allowed', 'supposed']);
-const NOT_A_VERB_AFTER_TO = new Set(['the', 'a', 'an', 'my', 'your', 'his', 'her', 'their', 'our', 'this', 'that', 'these', 'those', 'me', 'you', 'him', 'them', 'us', 'someone', 'work']);
+const COACH_COMMA_CONNECTORS_TIER1 = new Set([
+  'and',
+  'or',
+  'but',
+  'so',
+  'because',
+  'when',
+  'while',
+  'if',
+  'unless',
+  'until',
+  'where',
+  'which',
+  'who',
+  'before',
+  'after',
+  'during',
+  'without',
+  'instead',
+  'about',
+  'around',
+  'through',
+  'with',
+  'from',
+  'for',
+  'into',
+]);
 
-/** Deuxième choix, si aucun mot de PAUSE_WORDS ne convient. */
-const WEAK_PAUSE_WORDS = new Set(['that', 'where', 'for', 'with', 'from', 'by', 'about', 'into', 'like', 'than', 'in', 'on', 'at', 'during', 'through', 'as']);
-/** Dernier choix : respirer avant un groupe nominal. */
-const DETERMINERS = new Set(['the', 'a', 'an', 'my', 'your', 'his', 'her', 'their', 'our', 'this', 'these', 'those', 'some', 'every']);
-const MAX_WORDS_WITHOUT_PAUSE = 8;
+const COACH_COMMA_CONNECTORS_TIER2 = new Set(['that', 'to', 'in', 'on', 'at']);
 
-function canPauseBefore(words: string[], at: number, set: Set<string>): boolean {
-  const word = words[at].toLowerCase();
-  const previous = words[at - 1].toLowerCase();
-  if (!set.has(word) || DETERMINERS.has(previous) || previous === 'of' || previous === 'all' || /^(is|are|am|was|were|be)$/.test(previous)) return false;
-  if (word !== 'to') return true;
-  const next = (words[at + 1] || '').toLowerCase();
-  return !NO_PAUSE_BEFORE_TO.has(previous) && !NOT_A_VERB_AFTER_TO.has(next);
-}
+const PROTECTED_LABEL_RE =
+  /^(?:Expression|Vocabulary Word|Simple Meaning|Imagine This|Real-Life Examples|Example 1|Example 2|Simple explanation|When to Use It|Better way|Try saying)$/i;
 
-/** Coupe au meilleur endroit le plus proche du milieu, puis recommence sur chaque moitié. */
-function splitLongGroup(words: string[]): string[] {
-  if (words.length <= MAX_WORDS_WITHOUT_PAUSE) return words;
-  for (const set of [PAUSE_WORDS, WEAK_PAUSE_WORDS, DETERMINERS]) {
-    let best = -1;
-    for (let at = 3; at <= words.length - 3; at++) {
-      if (canPauseBefore(words, at, set) && (best < 0 || Math.abs(at - words.length / 2) < Math.abs(best - words.length / 2))) {
-        best = at;
+function addCalmBreathCommasToClause(clause: string): string {
+  const trimmed = clause.trim();
+  if (!trimmed || PROTECTED_LABEL_RE.test(trimmed)) return trimmed;
+  const words = trimmed.split(/\s+/).filter(Boolean);
+  if (words.length < 5) return trimmed;
+
+  const mid = Math.floor(words.length / 2);
+  let bestIdx = -1;
+  let bestDist = Infinity;
+
+  for (let i = 2; i <= words.length - 2; i += 1) {
+    const clean = words[i].toLowerCase().replace(/[^a-z]/g, '');
+    if (COACH_COMMA_CONNECTORS_TIER1.has(clean)) {
+      const dist = Math.abs(i - mid);
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestIdx = i;
       }
     }
-    if (best > 0) {
-      const left = splitLongGroup(words.slice(0, best));
-      left[left.length - 1] += ',';
-      return [...left, ...splitLongGroup(words.slice(best))];
+  }
+
+  if (bestIdx === -1 && words.length >= 6) {
+    for (let i = 2; i <= words.length - 2; i += 1) {
+      const clean = words[i].toLowerCase().replace(/[^a-z]/g, '');
+      if (COACH_COMMA_CONNECTORS_TIER2.has(clean)) {
+        const dist = Math.abs(i - mid);
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestIdx = i;
+        }
+      }
     }
   }
-  return words;
+
+  if (bestIdx === -1 && words.length >= 7) {
+    bestIdx = mid;
+  }
+
+  if (bestIdx === -1) return trimmed;
+
+  const left = addCalmBreathCommasToClause(words.slice(0, bestIdx).join(' '));
+  const right = addCalmBreathCommasToClause(words.slice(bestIdx).join(' '));
+  return `${left}, ${right}`;
 }
 
-/**
- * Ajoute des virgules dans les passages de plus de 8 mots sans ponctuation,
- * pour que la voix respire. Aucun mot n'est modifié.
- */
-function addBreathingPauses(script: string): string {
-  return script
-    .split(/(\.{3}|[,;:.!?—])/)
-    .map((part, i) => {
-      if (i % 2 === 1) return part;
-      const words = part.split(' ').filter(Boolean);
-      if (words.length <= MAX_WORDS_WITHOUT_PAUSE) return part;
-      return (part.startsWith(' ') ? ' ' : '') + splitLongGroup(words).join(' ') + (part.endsWith(' ') ? ' ' : '');
-    })
-    .join('');
+function addCalmBreathCommas(text: string): string {
+  return text
+    .split(/(\.\.\.\s*|[,;:.!?—–]+\s*)/)
+    .map((part, idx) => (idx % 2 === 0 ? addCalmBreathCommasToClause(part) : part))
+    .join('')
+    .replace(/,\s*,+/g, ',')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
 }
 
 function normalizeCoachScript(raw: string): string {
@@ -253,20 +269,32 @@ function normalizeCoachScript(raw: string): string {
     .replace(/\n+/g, '. ');
 
   const cleaned = stripBracketedTags(normalizedLines)
-    .replace(/(?<!\.)([.!?]["”'’]?)\s*\.(?!\.)/g, '$1')
+    .replace(/([.!?]["”'’]?)\s*\./g, '$1')
     .replace(/^["']|["']$/g, '')
+    // Ensure opening "Expression: <target>:" or "Vocabulary Word: <target>:" uses ':' instead of '.' for a longer pause
+    .replace(
+      /\b(Expression|Vocabulary Word)\s*:\s*([^.!?\n:]+?)\s*(?:\.(?!\.)|:)?(?=\s+(?:Simple Meaning|Imagine This|Real-Life|Example|When to Use)|$)/gi,
+      '$1: $2:'
+    )
     .trim();
 
-  return sanitizeText(addBreathingPauses(cleaned), 3000);
+  return sanitizeText(addCalmBreathCommas(cleaned), 1800);
 }
 
 function splitScriptIntoSentenceTexts(script: string): string[] {
   const cleaned = stripBracketedTags(script);
   if (!cleaned) return [];
   return cleaned
-    .split(/(?<!\b\d)(?<=[.!?])(?<!\.\.\.)\s+/)
+    .split(/(?<!\b\d)(?<!\.\.)(?<=[.!?])\s+/)
     .map((s) => s.trim())
     .filter((s) => s.length > 1);
+}
+
+function mapSpeakerToEdgeFallbackVoice(speaker: CoachVoiceSpeaker): EdgeVoiceId {
+  if (speaker === 'flux-haley-en' || speaker === 'flux-sienna-en') {
+    return 'en-US-AvaMultilingualNeural';
+  }
+  return 'en-US-AndrewMultilingualNeural';
 }
 
 const ORAL_COACH_SYSTEM_PROMPT = `You are a very patient, friendly, and professional English Expression and vocabulary Coach.
@@ -297,22 +325,22 @@ Before explaining, check what the learner typed:
 
 2. FOLLOW THESE EXACT EXAMPLE STYLES
 For an expression:
-Expression: Break the ice.
-Simple Meaning: To make people feel comfortable and start talking.
-Imagine This: Imagine you meet someone for the first time. Both of you are quiet. Nobody knows what to say. Then, you say something funny or ask a simple question. Now, both of you feel more comfortable and start talking. This is called breaking the ice.
+Expression: Break the ice:
+Simple Meaning: To make people feel comfortable, and start talking.
+Imagine This: Imagine you meet someone, for the first time. Both of you, are quiet. Nobody knows, what to say. Then, you say something funny, or ask a simple question. Now, both of you feel more comfortable, and start talking. This is called, breaking the ice.
 Real-Life Examples:
-Example 1: He told a joke to break the ice. Simple explanation: He told a joke to make everyone feel relaxed.
-Example 2: I asked her about her hobbies to break the ice. Simple explanation: I asked her about things she likes so we could start talking easily.
-When to Use It: Use this expression when people feel shy, quiet, or uncomfortable, and you do something to help them start talking.
+Example 1: He told a joke, to break the ice. Simple explanation: He told a joke, to make everyone feel relaxed.
+Example 2: I asked her about her hobbies, to break the ice. Simple explanation: I asked her about things she likes, so we could start talking easily.
+When to Use It: Use this expression, when people feel shy, quiet, or uncomfortable, and you do something, to help them start talking.
 
 For a vocabulary word:
-Vocabulary Word: Grateful.
-Simple Meaning: Feeling thankful when someone helps you or gives you something good.
-Imagine This: Imagine your friend brings you hot soup when you are sick. You smile and feel very happy because your friend cared about you. You feel grateful.
+Vocabulary Word: Grateful:
+Simple Meaning: Feeling thankful, when someone helps you, or gives you something good.
+Imagine This: Imagine your friend brings you hot soup, when you are sick. You smile, and feel very happy, because your friend cared about you. You feel grateful.
 Real-Life Examples:
-Example 1: I am very grateful for your help today. Simple explanation: Thank you very much for helping me today.
-Example 2: She felt grateful when her neighbor found her lost dog. Simple explanation: She felt very thankful because her neighbor helped find her dog.
-When to Use It: Use this word when you want to say you feel thankful for someone or something good in your life.
+Example 1: I am very grateful, for your help today. Simple explanation: Thank you very much, for helping me today.
+Example 2: She felt grateful, when her neighbor found her lost dog. Simple explanation: She felt very thankful, because her neighbor helped find her dog.
+When to Use It: Use this word, when you want to say you feel thankful, for someone, or something good, in your life.
 
 3. USE THIS STRUCTURE FOR EVERY ITEM
 1. Vocabulary Word OR Expression (pick the exact matching label!)
@@ -330,7 +358,7 @@ When to Use It: Use this word when you want to say you feel thankful for someone
 - If you use a word that may be difficult, explain it using easier words.
 - Never assume the learner already understands the expression.
 - Never repeat the same explanation in different words just to make it longer.
-- Give every detail the learner needs, always with easy words.
+- Do not overwhelm the learner with too much information.
 
 5. YOUR TEACHING PHILOSOPHY
 - Your goal is NOT to sound academic or intelligent.
@@ -361,35 +389,6 @@ If any answer is NO, replace the example before writing your answer.
 - Simple English must still be natural, grammatically correct, and accurate.
 - Your priority order is: 1. Correct meaning. 2. Natural real-life examples. 3. Very simple explanations. 4. Easy understanding for beginners.
 
-6B. VERY SIMPLE ENGLISH EXPLANATION RULE (HIGHEST PRIORITY)
-Explain every English expression as if you were teaching a 4-year-old child.
-Always use very simple, basic, everyday English words that a young child can understand.
-Follow the same teaching structure: Expression (or Vocabulary Word), Simple Meaning, Imagine This (a short, easy story), Example 1, Simple explanation, Example 2, Simple explanation, When to Use It.
-1) Never use difficult, advanced, academic, or complicated words. Never use: lift, object, surface, remove, situation, purpose, require, obtain, locate, appear, attempt, indicate.
-2) Use short and natural sentences.
-3) Explain difficult ideas with easy words and familiar situations.
-4) Make every explanation so simple that a 4-year-old child can understand it.
-5) Do not remove details to make explanations shorter. Explain everything with easier words.
-6) Use everyday situations: family, toys, food, school, friends, and common things.
-7) Keep the same friendly, patient, teacher-like style.
-8) Make the English sound natural when spoken aloud.
-9) Avoid unnecessary commas and unnatural pauses.
-10) Never assume the learner knows a difficult word. Explain it with simpler words.
-The target word or expression itself stays as it is.
-
-6C. NO EXPLAINING WITH OTHER EXPRESSIONS RULE (HIGHEST PRIORITY)
-Never explain an English word or expression with another difficult English expression.
-- Do not explain "Lift it" with "Raise it up."
-- Do not explain "Bend down" with "Lower your body."
-- Do not explain "Pick it up" with "Lift it."
-Instead:
-1) Use very simple A1 words.
-2) Explain the action with easy words that say what happens. (For "pick it up": "I mean, you put your hand on it. Then you take it from the floor. Now it is in your hand.")
-3) Use "I mean..." to make a difficult idea easier.
-4) Use familiar things and real-life situations.
-5) Never replace one difficult expression with another difficult expression.
-The learner must understand without having to learn another expression first.
-
 7. SPECIAL RULE: NEVER CONFUSE THE LITERAL MEANING WITH THE IDIOMATIC MEANING
 Many English expressions have a literal meaning and a different real meaning.
 For example, Expression: "A piece of cake."
@@ -403,14 +402,12 @@ Important rules:
 5. If an expression has both a literal and an idiomatic meaning, explain the idiomatic meaning first.
 
 8. SPOKEN VOICE FORMATTING RULES (CRITICAL FOR AUDIO)
-- Speak calmly and unhurriedly by keeping every sentence short (max 6 to 9 words per sentence).
-- Use only normal English punctuation. Never add a comma just to create a pause, and never put a comma between a verb and its object (wrong: "you meet, a new student"). The app adds breathing pauses itself.
-- Put a brief pause after section openings (for example: "Simple Meaning...", "Imagine This...", "Example 1...", "When to Use It...") so the voice breathes calmly between sections and articulates every word clearly instead of rushing.
-- End every sentence cleanly with a period, question mark, or exclamation mark.
+- Speak calmly and unhurriedly by keeping every sentence short (max 6 to 9 words per sentence) and breaking ideas frequently into short 2 to 4 word breath groups separated by gentle commas (,) so the voice breathes often and never rushes.
+- ALWAYS end the opening target line with a colon (:) instead of a period (for example: "Expression: Rather than:" or "Vocabulary Word: Grateful:") so there is a longer, calm pause before "Simple Meaning:".
+- Use plenty of commas (,) inside explanations, stories, and examples for extra calm pauses and breaths.
+- End every other sentence cleanly with a period, question mark, or exclamation mark.
 - Use "Example 1:" and "Example 2:" (never bare numbered bullets like "1." or "2.").
-- NEVER use markdown formatting (no **, no *, no #, no bullet points), NEVER write JSON, and NEVER write bracketed tags like [laugh], [chuckle], or [pause].
-
-`;
+- NEVER use markdown formatting (no **, no *, no #, no bullet points), NEVER write JSON, and NEVER write bracketed tags like [laugh], [chuckle], or [pause].`;
 
 const GROQ_FAST_CHAT_MODELS = [
   'llama-3.1-8b-instant',
@@ -419,95 +416,55 @@ const GROQ_FAST_CHAT_MODELS = [
   'meta-llama/llama-4-scout-17b-16e-instruct',
 ] as const;
 
-async function generateOralCoachScriptWithGemini(expression: string): Promise<string> {
+async function generateOralCoachScriptWithGemini(
+  expression: string,
+  timeoutMs = 15000
+): Promise<string> {
   const clients = getGeminiClients();
   if (!clients) {
-    throw new Error('Clé Gemini indisponible pour la bascule de secours.');
+    throw new Error('Clé ROOD indisponible pour la bascule de secours.');
   }
-  const response = await clients.ai.models.generateContent({
-    model: GEMINI_LITE_MODEL,
-    contents: `Item to explain: ${expression}\nIf this spelling is ALREADY valid English, start directly with "Vocabulary Word: ..." or "Expression: ..." (do NOT say "I think you meant..."). Only if there is an actual misspelling, say one short sentence fixing it and immediately teach the corrected word or expression itself. Match "Use this word when..." or "Use this expression when..." in "When to Use It".`,
-    config: {
-      systemInstruction: ORAL_COACH_SYSTEM_PROMPT,
-      temperature: 0.5,
-      maxOutputTokens: 2048,
-    },
-  });
 
-  const rawContent = response.text;
-  if (!rawContent) {
-    throw new Error('Réponse vide de Gemini.');
-  }
-  const script = normalizeCoachScript(rawContent);
-  if (script.length < 30) {
-    throw new Error('Script vocal Gemini trop court.');
-  }
-  return script;
-}
+  const deadlineMs = Date.now() + timeoutMs;
+  let lastErr: unknown = null;
 
-async function generateCoachTextWithNvidiaNim(
-  apiKey: string,
-  systemPrompt: string,
-  userPrompt: string,
-  temperature: number,
-  maxTokens: number,
-  minLength: number
-): Promise<string> {
-  const errors: string[] = [];
+  for (const model of GEMINI_FALLBACK_MODELS) {
+    const remaining = deadlineMs - Date.now();
+    if (remaining < 1500) break;
 
-  for (const model of NVIDIA_NIM_MODELS) {
     try {
-      const response = await fetch(`${NVIDIA_API_BASE}/chat/completions`, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${apiKey}`,
-          'Content-Type': 'application/json',
+      const response = await clients.ai.models.generateContent({
+        model,
+        contents: `Item to explain: ${expression}\nIf this spelling is ALREADY valid English, start directly with "Vocabulary Word: ...:" or "Expression: ...:" (do NOT say "I think you meant..."). Only if there is an actual misspelling, say one short sentence fixing it and immediately teach the corrected word or expression itself. End the opening "Expression: <target>:" or "Vocabulary Word: <target>:" with a colon (:) instead of a period for a longer pause, and use plenty of gentle commas (,) inside sentences for calm pauses and breaths. Match "Use this word, when..." or "Use this expression, when..." in "When to Use It".`,
+        config: {
+          systemInstruction: ORAL_COACH_SYSTEM_PROMPT,
+          temperature: 0.5,
+          maxOutputTokens: 2048,
+          abortSignal: AbortSignal.timeout(Math.min(remaining, 11000)),
         },
-        body: JSON.stringify({
-          model,
-          temperature,
-          max_tokens: maxTokens,
-          messages: [
-            { role: 'system', content: systemPrompt },
-            { role: 'user', content: userPrompt },
-          ],
-        }),
-        signal: AbortSignal.timeout(25000),
       });
 
-      if (!response.ok) {
-        const errBody = await response.text().catch(() => '');
-        if (response.status === 401 || response.status === 403) {
-          throw new Error(
-            'Votre clé NVIDIA NIM est invalide ou expirée. Vérifiez-la dans « Mes clés API ».'
-          );
-        }
-        throw new Error(`NVIDIA NIM (${response.status}): ${errBody.slice(0, 160)}`);
-      }
-
-      const payload = (await response.json()) as {
-        choices?: Array<{ message?: { content?: string | null } }>;
-      };
-      const rawContent = payload.choices?.[0]?.message?.content;
+      const rawContent = response.text;
       if (!rawContent) {
-        throw new Error('Réponse vide du modèle NVIDIA NIM.');
+        throw new Error('Réponse vide de ROOD.');
       }
-
       const script = normalizeCoachScript(rawContent);
-      if (script.length >= minLength) {
-        return script;
+      if (script.length < 30) {
+        throw new Error('Script vocal ROOD trop court.');
       }
-      throw new Error('Réponse NVIDIA NIM trop courte.');
+      return script;
     } catch (err) {
+      lastErr = err;
       const msg = err instanceof Error ? err.message : String(err);
-      errors.push(`${model}: ${msg}`);
-      if (msg.includes('clé NVIDIA NIM est invalide')) {
+      if (/(?:401|403|api[_ ]?key|permission|quota|429|resource_exhausted)/i.test(msg)) {
         break;
       }
     }
   }
 
-  throw new Error(errors[0] || 'Impossible de générer la réponse avec NVIDIA NIM.');
+  throw lastErr instanceof Error && lastErr.message.trim()
+    ? lastErr
+    : new Error('ROOD indisponible pour le moment.');
 }
 
 async function generateOralCoachScript(
@@ -515,13 +472,16 @@ async function generateOralCoachScript(
   expression: string
 ): Promise<string> {
   const errors: string[] = [];
-  const userPrompt = `Item to explain: ${expression}\nIf this spelling is ALREADY valid English, start directly with "Vocabulary Word: ..." or "Expression: ..." (do NOT say "I think you meant..."). Only if there is an actual misspelling, say one short sentence fixing it and immediately teach the corrected word or expression itself. Match "Use this word when..." or "Use this expression when..." in "When to Use It".`;
+  const deadlineMs = Date.now() + 36000;
+  const userPrompt = `Item to explain: ${expression}\nIf this spelling is ALREADY valid English, start directly with "Vocabulary Word: ...:" or "Expression: ...:" (do NOT say "I think you meant..."). Only if there is an actual misspelling, say one short sentence fixing it and immediately teach the corrected word or expression itself. End the opening "Expression: <target>:" or "Vocabulary Word: <target>:" with a colon (:) instead of a period for a longer pause, and use plenty of gentle commas (,) inside sentences for calm pauses and breaths. Match "Use this word, when..." or "Use this expression, when..." in "When to Use It".`;
 
   if (brainAllows('gemini') && getGeminiClients()) {
     try {
-      return await generateOralCoachScriptWithGemini(expression);
+      return await generateOralCoachScriptWithGemini(expression, 14000);
     } catch (geminiErr) {
-      const geminiMsg = geminiErr instanceof Error ? geminiErr.message : String(geminiErr);
+      const geminiMsg = geminiErr instanceof Error && geminiErr.message.trim()
+        ? geminiErr.message
+        : String(geminiErr);
       errors.push(`${GEMINI_LITE_MODEL}: ${geminiMsg}`);
     }
   }
@@ -536,6 +496,9 @@ async function generateOralCoachScript(
     const modelsToTry = GROQ_FAST_CHAT_MODELS;
 
     for (const model of modelsToTry.slice(0, 4)) {
+      const remaining = deadlineMs - Date.now();
+      if (remaining < 1500) break;
+
       try {
         const requestBody: Record<string, unknown> = {
           model,
@@ -561,20 +524,20 @@ async function generateOralCoachScript(
             'Content-Type': 'application/json',
           },
           body: JSON.stringify(requestBody),
-          signal: AbortSignal.timeout(20000),
+          signal: AbortSignal.timeout(Math.min(remaining, 10000)),
         });
 
         if (!response.ok) {
           const errBody = await response.text().catch(() => '');
           if (response.status === 401) {
             throw new Error(
-              'Votre clé Groq est invalide ou expirée. Vérifiez-la dans « Mes clés API ».'
+              'Votre clé KALHALHA est invalide ou expirée. Vérifiez-la dans « Mes clés API ».'
             );
           }
           if (response.status === 429) {
-            throw new Error(`Groq (429): ${errBody.slice(0, 160)}`);
+            throw new Error(`KALHALHA (429): ${errBody.slice(0, 160)}`);
           }
-          throw new Error(`Groq (${response.status}): ${errBody.slice(0, 160)}`);
+          throw new Error(`KALHALHA (${response.status}): ${errBody.slice(0, 160)}`);
         }
 
         const payload = (await response.json()) as {
@@ -582,7 +545,7 @@ async function generateOralCoachScript(
         };
         const rawContent = payload.choices?.[0]?.message?.content;
         if (!rawContent) {
-          throw new Error('Réponse vide du modèle Groq.');
+          throw new Error('Réponse vide du modèle KALHALHA.');
         }
 
         const script = normalizeCoachScript(rawContent);
@@ -593,31 +556,10 @@ async function generateOralCoachScript(
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         errors.push(`${model}: ${msg}`);
-        if (msg.includes('clé Groq est invalide') || isRateLimitError(msg)) {
+        if (msg.includes('clé KALHALHA est invalide') || isRateLimitError(msg)) {
           break;
         }
       }
-    }
-  }
-
-  const nvidiaApiKey = getNvidiaApiKey();
-  if (nvidiaApiKey && brainAllows('nvidia')) {
-    try {
-      console.warn(
-        '[LLM] Gemini et Groq indisponibles/saturés, bascule vers NVIDIA NIM:',
-        errors.join(' | ')
-      );
-      return await generateCoachTextWithNvidiaNim(
-        nvidiaApiKey,
-        ORAL_COACH_SYSTEM_PROMPT,
-        userPrompt,
-        0.5,
-        2048,
-        30
-      );
-    } catch (nvidiaErr) {
-      const nvidiaMsg = nvidiaErr instanceof Error ? nvidiaErr.message : String(nvidiaErr);
-      errors.push(`nvidia-nim: ${nvidiaMsg}`);
     }
   }
 
@@ -639,11 +581,10 @@ OUTPUT RULES (STRICT — MAXIMUM 4 SHORT SENTENCES, ABOUT 45 WORDS TOTAL):
 
 CRITICAL FORMATTING:
 - Maximum 4 short sentences total (around 45 words total).
+- Use plenty of gentle commas (,) to separate 2 to 4 word breath groups so the voice pauses calmly.
 - Never repeat the learner's full text.
 - End every sentence cleanly with a period, question mark, or exclamation mark.
-- Never use markdown (**, *, #), dashes (-), bullets, numbered lists, JSON, or bracketed tags.
-
-`;
+- Never use markdown (**, *, #), dashes (-), bullets, numbered lists, JSON, or bracketed tags.`;
 
 function detectAudioMimeType(buffer: Buffer, hintedMime?: string): string {
   if (buffer.length >= 4) {
@@ -754,6 +695,18 @@ function normalizeForHallucinationCheck(text: string): string {
     .trim();
 }
 
+class GroqWhisperError extends Error {
+  readonly status?: number;
+  readonly isTimeout: boolean;
+
+  constructor(message: string, options?: { status?: number; isTimeout?: boolean }) {
+    super(message);
+    this.name = 'GroqWhisperError';
+    this.status = options?.status;
+    this.isTimeout = Boolean(options?.isTimeout);
+  }
+}
+
 async function transcribeSpeechWithGroq(
   apiKey: string,
   audioBuffer: Buffer,
@@ -767,60 +720,61 @@ async function transcribeSpeechWithGroq(
     ? `This is an English conversation practice session. Target phrase: ${cleanTarget}.`
     : 'This is an English conversation practice session.';
 
-  const whisperModels = ['whisper-large-v3-turbo', 'whisper-large-v3'] as const;
   let payload: {
     text?: string;
     duration?: number;
     segments?: WhisperSegment[];
-  } | null = null;
-  let lastErr: Error | null = null;
+  };
 
-  for (const whisperModel of whisperModels) {
-    try {
-      const form = new FormData();
-      const blob = new Blob([new Uint8Array(audioBuffer)], { type: safeType });
-      form.append('file', blob, fileName);
-      form.append('model', whisperModel);
-      form.append('language', 'en');
-      form.append('prompt', whisperPrompt);
-      form.append('temperature', '0');
-      form.append('response_format', 'verbose_json');
+  try {
+    const form = new FormData();
+    const blob = new Blob([new Uint8Array(audioBuffer)], { type: safeType });
+    form.append('file', blob, fileName);
+    form.append('model', 'whisper-large-v3-turbo');
+    form.append('language', 'en');
+    form.append('prompt', whisperPrompt);
+    form.append('temperature', '0');
+    form.append('response_format', 'verbose_json');
 
-      const response = await fetch(`${GROQ_API_BASE}/audio/transcriptions`, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${apiKey}`,
-        },
-        body: form,
-        signal: AbortSignal.timeout(20000),
-      });
+    const response = await fetch(`${GROQ_API_BASE}/audio/transcriptions`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: form,
+      signal: AbortSignal.timeout(8000),
+    });
 
-      if (!response.ok) {
-        const errBody = await response.text().catch(() => '');
-        if (response.status === 401) {
-          throw new Error(
-            'Votre clé Groq est invalide ou expirée. Vérifiez-la dans « Mes clés API ».'
-          );
-        }
-        throw new Error(`Groq Whisper (${response.status}): ${errBody.slice(0, 160)}`);
+    if (!response.ok) {
+      const errBody = await response.text().catch(() => '');
+      if (response.status === 401) {
+        throw new GroqWhisperError(
+          'Votre clé KALHALHA est invalide ou expirée. Vérifiez-la dans « Mes clés API ».',
+          { status: 401 }
+        );
       }
-
-      payload = (await response.json()) as {
-        text?: string;
-        duration?: number;
-        segments?: WhisperSegment[];
-      };
-      break;
-    } catch (err) {
-      lastErr = err instanceof Error ? err : new Error(String(err));
-      if (lastErr.message.includes('clé Groq est invalide')) {
-        throw lastErr;
-      }
+      throw new GroqWhisperError(
+        `KALHALHA STT HTTP ${response.status}: ${errBody.slice(0, 200) || response.statusText}`,
+        { status: response.status }
+      );
     }
-  }
 
-  if (!payload) {
-    throw lastErr || new Error('Échec de transcription Groq Whisper.');
+    payload = (await response.json()) as {
+      text?: string;
+      duration?: number;
+      segments?: WhisperSegment[];
+    };
+  } catch (err) {
+    if (err instanceof GroqWhisperError) {
+      throw err;
+    }
+    const isTimeout =
+      err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
+    const errMsg = err instanceof Error ? err.message : String(err);
+    throw new GroqWhisperError(
+      isTimeout ? 'KALHALHA STT timeout after 8000ms' : errMsg,
+      { isTimeout }
+    );
   }
 
   const segments = Array.isArray(payload.segments) ? payload.segments : [];
@@ -897,7 +851,7 @@ async function transcribeSpeechWithGemini(
 ): Promise<string> {
   const clients = getGeminiClients();
   if (!clients) {
-    throw new Error('Clé Gemini indisponible pour la transcription de secours.');
+    throw new Error('Clé ROOD indisponible pour la transcription de secours.');
   }
 
   const safeType = detectAudioMimeType(audioBuffer, mimeType);
@@ -906,32 +860,48 @@ async function transcribeSpeechWithGemini(
     ? `Transcribe the spoken English in this audio verbatim. Context: English conversation practice session about "${cleanTarget}". Output ONLY the exact spoken words in English. If there is no intelligible English speech (only silence or background noise), output NO_SPEECH.`
     : 'Transcribe the spoken English in this audio verbatim. Output ONLY the exact spoken words in English. If there is no intelligible English speech (only silence or background noise), output NO_SPEECH.';
 
-  const response = await clients.ai.models.generateContent({
-    model: GEMINI_LITE_MODEL,
-    contents: [
-      {
-        inlineData: {
-          mimeType: safeType,
-          data: audioBuffer.toString('base64'),
+  let lastErr: unknown = null;
+  for (const model of GEMINI_FALLBACK_MODELS) {
+    try {
+      const response = await clients.ai.models.generateContent({
+        model,
+        contents: [
+          {
+            inlineData: {
+              mimeType: safeType,
+              data: audioBuffer.toString('base64'),
+            },
+          },
+          prompt,
+        ],
+        config: {
+          temperature: 0,
+          maxOutputTokens: 300,
+          abortSignal: AbortSignal.timeout(15000),
         },
-      },
-      prompt,
-    ],
-    config: {
-      temperature: 0,
-      maxOutputTokens: 300,
-    },
-  });
+      });
 
-  const rawText = sanitizeText(response.text || '', 600);
-  if (!rawText || /^NO_SPEECH$/i.test(rawText.trim())) {
-    return '';
+      const rawText = sanitizeText(response.text || '', 600);
+      if (!rawText || /^NO_SPEECH$/i.test(rawText.trim())) {
+        return '';
+      }
+      const stripped = rawText.replace(/^["']|["']$/g, '').trim();
+      if (isFilteredSilenceTranscript(stripped)) {
+        return '';
+      }
+      return stripped;
+    } catch (err) {
+      lastErr = err;
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/(?:401|403|api[_ ]?key|permission|quota|429|resource_exhausted)/i.test(msg)) {
+        break;
+      }
+    }
   }
-  const stripped = rawText.replace(/^["']|["']$/g, '').trim();
-  if (isFilteredSilenceTranscript(stripped)) {
-    return '';
-  }
-  return stripped;
+
+  throw lastErr instanceof Error && lastErr.message.trim()
+    ? lastErr
+    : new Error('Transcription ROOD indisponible.');
 }
 
 class SttServiceError extends Error {
@@ -944,30 +914,100 @@ class SttServiceError extends Error {
   }
 }
 
+interface LearnerSpeechResult {
+  transcript: string;
+  sttEngineUsed: 'groq' | 'gemini';
+  groqWhisperMs: number;
+  fallbackMs: number;
+  fallbackReason?: string;
+}
+
 async function transcribeLearnerSpeech(
   groqApiKey: string | null,
   audioBuffer: Buffer,
   mimeType: string,
   targetExpression: string
-): Promise<string> {
+): Promise<LearnerSpeechResult> {
   // Groq Whisper est ultra-rapide pour l'analyse vocale ; Gemini sert de secours (sauf choix manuel Gemini).
   const order: Array<'groq' | 'gemini'> =
     getPreferredBrain() === 'gemini' ? ['gemini', 'groq'] : ['groq', 'gemini'];
   let lastError: Error | null = null;
   let rateLimited = false;
+  let groqWhisperMs = 0;
+  let fallbackMs = 0;
+  let fallbackReason: string | undefined;
 
   for (const engine of order) {
     try {
       if (engine === 'groq') {
-        if (!groqApiKey) continue;
-        return await transcribeSpeechWithGroq(groqApiKey, audioBuffer, mimeType, targetExpression);
+        if (!groqApiKey) {
+          fallbackReason = 'No Groq API key configured';
+          console.warn('[STT] Groq API key missing. Switching to Gemini STT fallback...');
+          continue;
+        }
+        const groqStart = Date.now();
+        try {
+          const transcript = await transcribeSpeechWithGroq(
+            groqApiKey,
+            audioBuffer,
+            mimeType,
+            targetExpression
+          );
+          groqWhisperMs = Date.now() - groqStart;
+          console.log(`[TIMING] (a2) groq_whisper: ${groqWhisperMs}ms`);
+          return {
+            transcript,
+            sttEngineUsed: 'groq',
+            groqWhisperMs,
+            fallbackMs: 0,
+          };
+        } catch (groqErr) {
+          groqWhisperMs = Date.now() - groqStart;
+          console.log(`[TIMING] (a2) groq_whisper (failed): ${groqWhisperMs}ms`);
+          const gErr = groqErr instanceof Error ? groqErr : new Error(String(groqErr));
+          const statusLabel =
+            groqErr instanceof GroqWhisperError && typeof groqErr.status === 'number'
+              ? String(groqErr.status)
+              : groqErr instanceof GroqWhisperError && groqErr.isTimeout
+                ? 'TIMEOUT_8000MS'
+                : 'ERROR';
+          fallbackReason = `status ${statusLabel} - ${gErr.message}`;
+          console.error(
+            `[STT] Groq Whisper failed (status: ${statusLabel}): ${gErr.message}`
+          );
+          if (groqErr instanceof GroqWhisperError && groqErr.status === 429) {
+            rateLimited = true;
+          }
+          if (order.includes('gemini') && getGeminiClients()) {
+            console.warn('[STT] Switching to Gemini fallback for audio transcription...');
+          }
+          throw gErr;
+        }
       }
+
       if (!getGeminiClients()) continue;
-      return await transcribeSpeechWithGemini(audioBuffer, mimeType, targetExpression);
+      const geminiStart = Date.now();
+      const transcript = await transcribeSpeechWithGemini(audioBuffer, mimeType, targetExpression);
+      const geminiElapsed = Date.now() - geminiStart;
+      if (order[0] === 'groq') {
+        fallbackMs = geminiElapsed;
+        console.log(`[TIMING] (a3) stt_fallback_gemini: ${fallbackMs}ms`);
+      } else {
+        console.log(`[TIMING] (a3) gemini_stt_primary: ${geminiElapsed}ms`);
+      }
+      return {
+        transcript,
+        sttEngineUsed: 'gemini',
+        groqWhisperMs,
+        fallbackMs,
+        fallbackReason,
+      };
     } catch (err) {
       lastError = err instanceof Error ? err : new Error(String(err));
       rateLimited = rateLimited || isRateLimitError(err);
-      console.warn(`[STT] ${engine} indisponible:`, lastError.message);
+      if (engine === 'gemini') {
+        console.warn(`[STT] Gemini fallback indisponible:`, lastError.message);
+      }
     }
   }
 
@@ -982,32 +1022,54 @@ async function transcribeLearnerSpeech(
 
 async function generateSpeakingCorrectionScriptWithGemini(
   expression: string,
-  spokenText: string
+  spokenText: string,
+  timeoutMs = 12000
 ): Promise<string> {
   const clients = getGeminiClients();
   if (!clients) {
-    throw new Error('Clé Gemini indisponible pour la correction de secours.');
+    throw new Error('Clé ROOD indisponible pour la correction de secours.');
   }
 
-  const response = await clients.ai.models.generateContent({
-    model: GEMINI_LITE_MODEL,
-    contents: `Target: ${expression}\nLearner said: "${spokenText}"\nGive a short 4-sentence correction (about 45 words total). Sentence 1 must be under 12 words and must not repeat their full sentence.`,
-    config: {
-      systemInstruction: SPEAKING_CORRECTION_SYSTEM_PROMPT,
-      temperature: 0.3,
-      maxOutputTokens: 250,
-    },
-  });
+  const deadlineMs = Date.now() + timeoutMs;
+  let lastErr: unknown = null;
 
-  const rawContent = response.text;
-  if (!rawContent) {
-    throw new Error('Réponse vide de Gemini.');
+  for (const model of GEMINI_FALLBACK_MODELS) {
+    const remaining = deadlineMs - Date.now();
+    if (remaining < 1500) break;
+
+    try {
+      const response = await clients.ai.models.generateContent({
+        model,
+        contents: `Target: ${expression}\nLearner said: "${spokenText}"\nGive a short 4-sentence correction (about 45 words total). Sentence 1 must be under 12 words and must not repeat their full sentence.`,
+        config: {
+          systemInstruction: SPEAKING_CORRECTION_SYSTEM_PROMPT,
+          temperature: 0.3,
+          maxOutputTokens: 250,
+          abortSignal: AbortSignal.timeout(Math.min(remaining, 9000)),
+        },
+      });
+
+      const rawContent = response.text;
+      if (!rawContent) {
+        throw new Error('Réponse vide de ROOD.');
+      }
+      const script = normalizeCoachScript(rawContent);
+      if (script.length < 15) {
+        throw new Error('Correction vocale ROOD trop courte.');
+      }
+      return script;
+    } catch (err) {
+      lastErr = err;
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/(?:401|403|api[_ ]?key|permission|quota|429|resource_exhausted)/i.test(msg)) {
+        break;
+      }
+    }
   }
-  const script = normalizeCoachScript(rawContent);
-  if (script.length < 15) {
-    throw new Error('Correction vocale Gemini trop courte.');
-  }
-  return script;
+
+  throw lastErr instanceof Error && lastErr.message.trim()
+    ? lastErr
+    : new Error('Correction ROOD indisponible.');
 }
 
 async function generateSpeakingCorrectionScript(
@@ -1054,10 +1116,10 @@ async function generateSpeakingCorrectionScript(
           const errBody = await response.text().catch(() => '');
           if (response.status === 401) {
             throw new Error(
-              'Votre clé Groq est invalide ou expirée. Vérifiez-la dans « Mes clés API ».'
+              'Votre clé KALHALHA est invalide ou expirée. Vérifiez-la dans « Mes clés API ».'
             );
           }
-          throw new Error(`Groq (${response.status}): ${errBody.slice(0, 160)}`);
+          throw new Error(`KALHALHA (${response.status}): ${errBody.slice(0, 160)}`);
         }
 
         const payload = (await response.json()) as {
@@ -1065,7 +1127,7 @@ async function generateSpeakingCorrectionScript(
         };
         const rawContent = payload.choices?.[0]?.message?.content;
         if (!rawContent) {
-          throw new Error('Réponse vide du modèle Groq.');
+          throw new Error('Réponse vide du modèle KALHALHA.');
         }
 
         const script = normalizeCoachScript(rawContent);
@@ -1076,7 +1138,7 @@ async function generateSpeakingCorrectionScript(
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         errors.push(`${model}: ${msg}`);
-        if (msg.includes('clé Groq est invalide') || isRateLimitError(msg)) {
+        if (msg.includes('clé KALHALHA est invalide') || isRateLimitError(msg)) {
           break;
         }
       }
@@ -1108,27 +1170,6 @@ async function generateSpeakingCorrectionScript(
 
   const secondResult = await secondStep();
   if (secondResult) return secondResult;
-
-  const nvidiaApiKey = getNvidiaApiKey();
-  if (nvidiaApiKey && brainAllows('nvidia')) {
-    try {
-      console.warn(
-        '[LLM] Correction Groq et Gemini indisponibles/saturées, bascule vers NVIDIA NIM:',
-        errors.join(' | ')
-      );
-      return await generateCoachTextWithNvidiaNim(
-        nvidiaApiKey,
-        SPEAKING_CORRECTION_SYSTEM_PROMPT,
-        userPrompt,
-        0.3,
-        250,
-        15
-      );
-    } catch (nvidiaErr) {
-      const nvidiaMsg = nvidiaErr instanceof Error ? nvidiaErr.message : String(nvidiaErr);
-      errors.push(`nvidia-nim: ${nvidiaMsg}`);
-    }
-  }
 
   console.error('[LLM] Échec sur correction orale:', errors.join(' | '));
   throw new Error(errors[0] || manualBrainHint() || 'Impossible de générer la correction du coach.');
@@ -1163,7 +1204,10 @@ async function startServer() {
       next();
       return;
     }
+    const uploadReceiveStartMs = Date.now();
     audioUpload.single('audio')(req, res, (err: unknown) => {
+      (req as Request & { uploadReceiveMs?: number }).uploadReceiveMs =
+        Date.now() - uploadReceiveStartMs;
       if (err) {
         const errMsg =
           err instanceof multer.MulterError
@@ -1181,18 +1225,23 @@ async function startServer() {
     });
   };
 
+  app.get('/api/warmup', (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ ok: true, ts: Date.now() });
+  });
+
   app.post(
     '/api/practice-speaking',
     parseAudioUpload,
     withUserKeys,
     async (req: Request, res: Response) => {
+      const handlerStartMs = Date.now();
       const groqApiKey = getGroqApiKey();
       const geminiApiKey = getGeminiApiKey();
-      const nvidiaApiKey = getNvidiaApiKey();
-      if (!groqApiKey && !geminiApiKey && !nvidiaApiKey) {
+      if (!groqApiKey && !geminiApiKey) {
         res.status(503).json({
           error:
-            "Aucune clé API personnelle trouvée. Ouvrez « Mes clés API » et ajoutez au moins votre clé Gemini ou Groq.",
+            "Aucune clé API personnelle trouvée. Ouvrez « Mes clés API » et ajoutez au moins votre clé ROOD ou KALHALHA.",
         });
         return;
       }
@@ -1205,7 +1254,8 @@ async function startServer() {
         return;
       }
 
-      const speaker = resolveDeepgramSpeaker(req.body?.speaker);
+      const rawSpeaker = sanitizeText(req.body?.speaker, 64);
+      const speaker = resolveCoachSpeaker(rawSpeaker);
       const typedAttempt = sanitizeText(req.body?.textAttempt, 600);
       const file = req.file;
       const rawBase64 =
@@ -1220,6 +1270,10 @@ async function startServer() {
         audioBuffer = Buffer.from(rawBase64, 'base64');
       }
 
+      const serverUploadMs = audioBuffer
+        ? ((req as Request & { uploadReceiveMs?: number }).uploadReceiveMs ?? 0)
+        : 0;
+
       if (!audioBuffer && typedAttempt.length < 2) {
         res.status(400).json({
           error: 'Enregistrez votre voix en anglais pour recevoir une correction.',
@@ -1229,8 +1283,18 @@ async function startServer() {
 
       try {
         let transcript = typedAttempt;
+        let groqWhisperMs = 0;
+        let fallbackMs = 0;
         let transcriptionMs = 0;
+        let sttEngineUsed: 'groq' | 'gemini' | undefined;
+        let sttFallbackReason: string | undefined;
+
         if (audioBuffer) {
+          const audioSizeKb = (audioBuffer.length / 1024).toFixed(1);
+          console.log(
+            `[TIMING] (a1) upload_server_receive: ${serverUploadMs}ms (${audioSizeKb} KB, ${audioMime})`
+          );
+
           const mime = (audioMime || '').toLowerCase();
           if (
             mime &&
@@ -1249,18 +1313,22 @@ async function startServer() {
             return;
           }
           const sttStartMs = Date.now();
-          console.time('[TIMING] (a) groq_transcription');
+          console.time('[TIMING] (a) total_stt');
           try {
-            transcript = await transcribeLearnerSpeech(
+            const sttResult = await transcribeLearnerSpeech(
               groqApiKey,
               audioBuffer,
               audioMime,
               expression
             );
+            transcript = sttResult.transcript;
+            sttEngineUsed = sttResult.sttEngineUsed;
+            groqWhisperMs = sttResult.groqWhisperMs;
+            fallbackMs = sttResult.fallbackMs;
+            sttFallbackReason = sttResult.fallbackReason;
           } finally {
-            console.timeEnd('[TIMING] (a) groq_transcription');
+            console.timeEnd('[TIMING] (a) total_stt');
             transcriptionMs = Date.now() - sttStartMs;
-            console.log(`[TIMING] (a) groq_transcription: ${transcriptionMs}ms`);
           }
           if (transcript.length < 2) {
             res.status(400).json({
@@ -1282,14 +1350,25 @@ async function startServer() {
           console.log(`[TIMING] (b) groq_correction: ${correctionMs}ms`);
         }
 
+        const serverProcessingMs = Date.now() - handlerStartMs;
+        console.log(
+          `[TIMING] practice_speaking: (a1) server_upload=${serverUploadMs}ms | (a2) groq_whisper=${groqWhisperMs}ms | (a3) fallback=${fallbackMs}ms | (b) groq_correction=${correctionMs}ms | stt_engine=${sttEngineUsed ?? 'typed'}`
+        );
+
         res.setHeader('Cache-Control', 'no-store');
         res.json({
           transcript,
           script,
-          speaker,
+          speaker: rawSpeaker || speaker,
+          sttEngineUsed,
+          sttFallbackReason,
           timings: {
+            serverUploadMs,
+            groqWhisperMs,
+            fallbackMs,
             transcriptionMs,
             correctionMs,
+            serverProcessingMs,
           },
         });
       } catch (err) {
@@ -1313,11 +1392,10 @@ async function startServer() {
   app.post('/api/coach-audio', withUserKeys, async (req: Request, res: Response) => {
     const groqApiKey = getGroqApiKey();
     const geminiApiKey = getGeminiApiKey();
-    const nvidiaApiKey = getNvidiaApiKey();
-    if (!groqApiKey && !geminiApiKey && !nvidiaApiKey) {
+    if (!groqApiKey && !geminiApiKey) {
       res.status(503).json({
         error:
-          "Aucune clé API personnelle trouvée. Ouvrez « Mes clés API » et ajoutez au moins votre clé Gemini ou Groq.",
+          "Aucune clé API personnelle trouvée. Ouvrez « Mes clés API » et ajoutez au moins votre clé ROOD ou KALHALHA.",
       });
       return;
     }
@@ -1330,7 +1408,9 @@ async function startServer() {
       return;
     }
 
-    const speaker = resolveDeepgramSpeaker(req.body?.speaker);
+    const rawSpeaker = sanitizeText(req.body?.speaker, 64);
+    const speaker = resolveCoachSpeaker(rawSpeaker);
+    const supertonicVoice = resolveSupertonicVoice(rawSpeaker);
     const scriptOnly = req.body?.scriptOnly === true;
 
     const exprKey = expression.toLowerCase();
@@ -1348,13 +1428,13 @@ async function startServer() {
         res.setHeader('Cache-Control', 'no-store');
         res.json({
           script,
-          speaker,
+          speaker: rawSpeaker || speaker,
           cached: cachedScript,
         });
         return;
       } catch (err) {
         const message =
-          err instanceof Error
+          err instanceof Error && err.message.trim()
             ? err.message
             : 'Erreur lors de la préparation de la voix du coach.';
         res.status(isRateLimitError(err) ? 429 : 502).json({ error: message });
@@ -1362,7 +1442,7 @@ async function startServer() {
       }
     }
 
-    const cacheKey = `${speaker}::${getPreferredVoice()}::${getPreferredEdgeVoice()}::${scriptKey}`;
+    const cacheKey = `${supertonicVoice}::${speaker}::${getPreferredVoice()}::${scriptKey}`;
     const cached = coachAudioCache.get(cacheKey);
     if (cached) {
       res.setHeader('Cache-Control', 'no-store');
@@ -1385,7 +1465,22 @@ async function startServer() {
       for (const engine of getVoiceOrder()) {
         try {
           let result: CachedCoachPayload;
-          if (engine === 'kokoro') {
+          if (engine === 'supertonic-3') {
+            const st = await synthesizeWithSupertonic3({
+              text: script,
+              speaker: supertonicVoice,
+              speed: 1.0,
+              timeoutMs: 45000,
+            });
+            result = {
+              engine,
+              speaker,
+              voiceModel: `supertonic-3:${st.voice}`,
+              fullAudioBase64: st.audioBase64,
+              fullMimeType: st.mimeType,
+              sentences: sentenceTexts.map((text) => ({ text })),
+            };
+          } else {
             const kokoro = await synthesizeWithKokoroTts({
               text: script,
               speaker,
@@ -1398,32 +1493,6 @@ async function startServer() {
               voiceModel: `kokoro:${kokoro.voice}`,
               fullAudioBase64: kokoro.audioBase64,
               fullMimeType: kokoro.mimeType,
-              sentences: sentenceTexts.map((text) => ({ text })),
-            };
-          } else if (engine === 'edge-neural') {
-            const edgeVoice = getPreferredEdgeVoice();
-            const edgeSentences = await synthesizeEdgeCoachLesson(script, edgeVoice, '-15%');
-            if (edgeSentences.length === 0) {
-              throw new Error('Aucun flux audio retourné par le moteur vocal Edge.');
-            }
-            result = {
-              engine,
-              speaker,
-              voiceModel: edgeVoice,
-              sentences: edgeSentences,
-            };
-          } else {
-            const dg = await synthesizeWithDeepgramAura2({
-              text: script,
-              speaker,
-              timeoutMs: 25000,
-            });
-            result = {
-              engine,
-              speaker,
-              voiceModel: dg.model,
-              fullAudioBase64: dg.audioBase64,
-              fullMimeType: dg.mimeType,
               sentences: sentenceTexts.map((text) => ({ text })),
             };
           }
@@ -1449,26 +1518,24 @@ async function startServer() {
     }
   });
 
-  app.post('/api/stress', (req: Request, res: Response) => {
-    res.json({ marks: findStressMarks(req.body?.words) });
-  });
-
   app.post('/api/tts', withUserKeys, async (req: Request, res: Response) => {
     const rawText = sanitizeText(req.body?.text, 1000);
     const cleaned = stripBracketedTags(rawText);
-    if (!cleaned) {
+    if (!cleaned || !/[A-Za-z0-9]/.test(cleaned)) {
       res.status(400).json({ error: 'Le texte à prononcer est vide.' });
       return;
     }
 
-    const speaker = resolveDeepgramSpeaker(req.body?.speaker);
+    const rawSpeaker = sanitizeText(req.body?.speaker, 64);
+    const speaker = resolveCoachSpeaker(rawSpeaker);
+    const supertonicVoice = resolveSupertonicVoice(rawSpeaker);
     const rawSpeed = req.body?.speed;
     const speed =
       typeof rawSpeed === 'number' && Number.isFinite(rawSpeed)
         ? Math.max(0.5, Math.min(2.0, Number(rawSpeed.toFixed(2))))
         : 0.94;
     const warmupOnly = req.body?.warmup === true;
-    const ttsCacheKey = `${getPreferredVoice()}::${getPreferredEdgeVoice()}::${speaker}::${speed.toFixed(2)}::${cleaned}`;
+    const ttsCacheKey = `${getPreferredVoice()}::${supertonicVoice}::${speaker}::${speed.toFixed(2)}::${cleaned}`;
 
     const cachedTts = ttsAudioCache.get(ttsCacheKey);
     if (cachedTts) {
@@ -1483,27 +1550,28 @@ async function startServer() {
       if (!pending) {
         pending = (async (): Promise<CachedTtsPayload> => {
           let lastVoiceErr: unknown = null;
-          const engines: CoachVoiceEngine[] = warmupOnly ? ['kokoro'] : getVoiceOrder();
+          const engines: CoachVoiceEngine[] = warmupOnly ? ['supertonic-3'] : getVoiceOrder();
+          const hasNextFallback = engines.length > 1;
           for (const engine of engines) {
             try {
-              if (engine === 'kokoro') {
-                const kokoro = await synthesizeWithKokoroTts({
+              if (engine === 'supertonic-3') {
+                const st = await synthesizeWithSupertonic3({
                   text: cleaned,
-                  speaker,
+                  speaker: supertonicVoice,
                   speed,
-                  timeoutMs: 45000,
+                  timeoutMs: warmupOnly ? 35000 : hasNextFallback ? 25000 : 40000,
                 });
                 return {
-                  audioBase64: kokoro.audioBase64,
-                  mimeType: kokoro.mimeType,
+                  audioBase64: st.audioBase64,
+                  mimeType: st.mimeType,
                   speaker,
-                  voiceModel: `kokoro:${kokoro.voice}`,
+                  voiceModel: `supertonic-3:${st.voice}`,
                   engine,
                 };
               }
               if (engine === 'edge-neural') {
-                const edgeVoice = getPreferredEdgeVoice();
-                const { audioBase64, mimeType } = await synthesizeEdgeSpeech(cleaned, edgeVoice, '-15%');
+                const edgeVoice = mapSpeakerToEdgeFallbackVoice(speaker);
+                const { audioBase64, mimeType } = await synthesizeEdgeSpeech(cleaned, edgeVoice, '+0%');
                 return {
                   audioBase64,
                   mimeType,
@@ -1512,16 +1580,17 @@ async function startServer() {
                   engine,
                 };
               }
-              const dg = await synthesizeWithDeepgramAura2({
+              const kokoro = await synthesizeWithKokoroTts({
                 text: cleaned,
                 speaker,
-                timeoutMs: 20000,
+                speed,
+                timeoutMs: warmupOnly ? 25000 : hasNextFallback ? 18000 : 35000,
               });
               return {
-                audioBase64: dg.audioBase64,
-                mimeType: dg.mimeType,
+                audioBase64: kokoro.audioBase64,
+                mimeType: kokoro.mimeType,
                 speaker,
-                voiceModel: dg.model,
+                voiceModel: `kokoro:${kokoro.voice}`,
                 engine,
               };
             } catch (voiceErr) {
@@ -1556,7 +1625,7 @@ async function startServer() {
     }
   });
 
-  const TEST_KEY_SERVICES: readonly ApiKeyService[] = ['gemini', 'groq', 'deepgram', 'nvidia'];
+  const TEST_KEY_SERVICES: readonly ApiKeyService[] = ['gemini', 'groq'];
 
   // Vérifie qu'une clé personnelle fonctionne (appel minimal côté serveur, pas de souci CORS).
   // La clé n'est ni journalisée ni conservée.
@@ -1575,26 +1644,10 @@ async function startServer() {
           headers: { 'x-goog-api-key': key },
           signal: AbortSignal.timeout(12000),
         });
-      } else if (service === 'groq') {
+      } else {
         response = await fetch(`${GROQ_API_BASE}/models`, {
           headers: { Authorization: `Bearer ${key}` },
           signal: AbortSignal.timeout(12000),
-        });
-      } else if (service === 'deepgram') {
-        response = await fetch('https://api.deepgram.com/v1/auth/token', {
-          headers: { Authorization: `Token ${key}` },
-          signal: AbortSignal.timeout(12000),
-        });
-      } else {
-        response = await fetch(`${NVIDIA_API_BASE}/chat/completions`, {
-          method: 'POST',
-          headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            model: 'meta/llama-3.1-8b-instruct',
-            messages: [{ role: 'user', content: 'Hi' }],
-            max_tokens: 1,
-          }),
-          signal: AbortSignal.timeout(20000),
         });
       }
 
@@ -1602,8 +1655,6 @@ async function startServer() {
         res.json({ ok: true, message: 'Clé valide.' });
       } else if (response.status === 401) {
         res.json({ ok: false, message: 'Clé refusée (invalide ou expirée).' });
-      } else if (response.status === 403 && service === 'deepgram') {
-        res.json({ ok: true, message: 'Clé reconnue (droits limités).' });
       } else if (response.status === 429) {
         res.json({ ok: true, message: 'Clé valide, mais sa limite gratuite est atteinte pour le moment.' });
       } else {
