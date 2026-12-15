@@ -377,6 +377,19 @@ Follow the same teaching structure: Expression (or Vocabulary Word), Simple Mean
 10) Never assume the learner knows a difficult word. Explain it with simpler words.
 The target word or expression itself stays as it is.
 
+6C. NO EXPLAINING WITH OTHER EXPRESSIONS RULE (HIGHEST PRIORITY)
+Never explain an English word or expression with another difficult English expression.
+- Do not explain "Lift it" with "Raise it up."
+- Do not explain "Bend down" with "Lower your body."
+- Do not explain "Pick it up" with "Lift it."
+Instead:
+1) Use very simple A1 words.
+2) Explain the action with easy words that say what happens. (For "pick it up": "I mean, you put your hand on it. Then you take it from the floor. Now it is in your hand.")
+3) Use "I mean..." to make a difficult idea easier.
+4) Use familiar things and real-life situations.
+5) Never replace one difficult expression with another difficult expression.
+The learner must understand without having to learn another expression first.
+
 7. SPECIAL RULE: NEVER CONFUSE THE LITERAL MEANING WITH THE IDIOMATIC MEANING
 Many English expressions have a literal meaning and a different real meaning.
 For example, Expression: "A piece of cake."
