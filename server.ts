@@ -1375,7 +1375,7 @@ async function startServer() {
             };
           } else if (engine === 'edge-neural') {
             const edgeVoice = getPreferredEdgeVoice();
-            const edgeSentences = await synthesizeEdgeCoachLesson(script, edgeVoice, '+0%');
+            const edgeSentences = await synthesizeEdgeCoachLesson(script, edgeVoice, '-15%');
             if (edgeSentences.length === 0) {
               throw new Error('Aucun flux audio retourné par le moteur vocal Edge.');
             }
@@ -1477,7 +1477,7 @@ async function startServer() {
               }
               if (engine === 'edge-neural') {
                 const edgeVoice = getPreferredEdgeVoice();
-                const { audioBase64, mimeType } = await synthesizeEdgeSpeech(cleaned, edgeVoice, '+0%');
+                const { audioBase64, mimeType } = await synthesizeEdgeSpeech(cleaned, edgeVoice, '-15%');
                 return {
                   audioBase64,
                   mimeType,
