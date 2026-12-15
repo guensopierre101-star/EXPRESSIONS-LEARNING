@@ -2459,7 +2459,7 @@ export default function App() {
         <div className="max-w-2xl mx-auto h-full px-4 sm:px-6 flex items-center justify-between gap-2">
           <div className="min-w-0">
             <span className="font-display text-lg font-semibold tracking-tight text-slate-900 block truncate">
-              Expression Coach
+              HITS EXPRAVO
             </span>
           </div>
 
