@@ -186,6 +186,40 @@ const PAUSE_WORDS = new Set(['and', 'or', 'but', 'because', 'so', 'when', 'while
 const NO_PAUSE_BEFORE_TO = new Set(['want', 'wants', 'wanted', 'need', 'needs', 'needed', 'going', 'have', 'has', 'had', 'like', 'likes', 'try', 'tries', 'tried', 'trying', 'used', 'able', 'forced', 'how', 'what', 'forward', 'about', 'ready', 'easy', 'difficult', 'happy', 'it', 'them', 'him', 'her', 'me', 'you', 'us', 'talk', 'talking', 'listen', 'go', 'goes', 'went', 'get', 'got', 'give', 'gave', 'begin', 'start', 'started', 'decide', 'decided', 'learn', 'allowed', 'supposed']);
 const NOT_A_VERB_AFTER_TO = new Set(['the', 'a', 'an', 'my', 'your', 'his', 'her', 'their', 'our', 'this', 'that', 'these', 'those', 'me', 'you', 'him', 'them', 'us', 'someone', 'work']);
 
+/** Deuxième choix, si aucun mot de PAUSE_WORDS ne convient. */
+const WEAK_PAUSE_WORDS = new Set(['that', 'where', 'for', 'with', 'from', 'by', 'about', 'into', 'like', 'than', 'in', 'on', 'at', 'during', 'through', 'as']);
+/** Dernier choix : respirer avant un groupe nominal. */
+const DETERMINERS = new Set(['the', 'a', 'an', 'my', 'your', 'his', 'her', 'their', 'our', 'this', 'these', 'those', 'some', 'every']);
+const MAX_WORDS_WITHOUT_PAUSE = 8;
+
+function canPauseBefore(words: string[], at: number, set: Set<string>): boolean {
+  const word = words[at].toLowerCase();
+  const previous = words[at - 1].toLowerCase();
+  if (!set.has(word) || DETERMINERS.has(previous) || previous === 'of' || previous === 'all') return false;
+  if (word !== 'to') return true;
+  const next = (words[at + 1] || '').toLowerCase();
+  return !NO_PAUSE_BEFORE_TO.has(previous) && !NOT_A_VERB_AFTER_TO.has(next);
+}
+
+/** Coupe au meilleur endroit le plus proche du milieu, puis recommence sur chaque moitié. */
+function splitLongGroup(words: string[]): string[] {
+  if (words.length <= MAX_WORDS_WITHOUT_PAUSE) return words;
+  for (const set of [PAUSE_WORDS, WEAK_PAUSE_WORDS, DETERMINERS]) {
+    let best = -1;
+    for (let at = 3; at <= words.length - 3; at++) {
+      if (canPauseBefore(words, at, set) && (best < 0 || Math.abs(at - words.length / 2) < Math.abs(best - words.length / 2))) {
+        best = at;
+      }
+    }
+    if (best > 0) {
+      const left = splitLongGroup(words.slice(0, best));
+      left[left.length - 1] += ',';
+      return [...left, ...splitLongGroup(words.slice(best))];
+    }
+  }
+  return words;
+}
+
 /**
  * Ajoute des virgules dans les passages de plus de 8 mots sans ponctuation,
  * pour que la voix respire. Aucun mot n'est modifié.
@@ -196,37 +230,10 @@ function addBreathingPauses(script: string): string {
     .map((part, i) => {
       if (i % 2 === 1) return part;
       const words = part.split(' ').filter(Boolean);
-      if (words.length <= 8) return part;
-      let sinceBreak = 0;
-      for (let w = 0; w < words.length; w++) {
-        const word = words[w].toLowerCase();
-        const previous = (words[w - 1] || '').toLowerCase();
-        const next = (words[w + 1] || '').toLowerCase();
-        const skipTo = word === 'to' && (NO_PAUSE_BEFORE_TO.has(previous) || NOT_A_VERB_AFTER_TO.has(next));
-        if (PAUSE_WORDS.has(word) && !skipTo && sinceBreak >= 4 && words.length - w >= 3) {
-          words[w - 1] += ',';
-          sinceBreak = 0;
-        }
-        sinceBreak++;
-      }
-      return (part.startsWith(' ') ? ' ' : '') + words.join(' ') + (part.endsWith(' ') ? ' ' : '');
+      if (words.length <= MAX_WORDS_WITHOUT_PAUSE) return part;
+      return (part.startsWith(' ') ? ' ' : '') + splitLongGroup(words).join(' ') + (part.endsWith(' ') ? ' ' : '');
     })
     .join('');
-}
-
-/** Vrai si le mot commence par un son voyelle (là où la liaison se fait). */
-function startsWithVowelSound(word: string): boolean {
-  const w = word.toLowerCase().replace(/^["“‘'(]+/, '');
-  if (/^(hour|honest|honou?r|heir)/.test(w)) return true;
-  if (/^(one\b|ones\b|once\b|uni(?![mn])|use|usu|you|euro)/.test(w)) return false;
-  return /^[aeiou]/.test(w);
-}
-
-/** Place « - » entre deux mots liés (« friend - are - on - a »), sans traverser la ponctuation. */
-function separateLiaisons(script: string): string {
-  return script.replace(/(?<=[A-Za-z]) (\S+)/g, (match, next: string) =>
-    startsWithVowelSound(next) ? ` - ${next}` : match
-  );
 }
 
 function normalizeCoachScript(raw: string): string {
@@ -250,7 +257,7 @@ function normalizeCoachScript(raw: string): string {
     .replace(/^["']|["']$/g, '')
     .trim();
 
-  return sanitizeText(separateLiaisons(addBreathingPauses(cleaned)), 1800);
+  return sanitizeText(addBreathingPauses(cleaned), 1800);
 }
 
 function splitScriptIntoSentenceTexts(script: string): string[] {
@@ -1428,8 +1435,7 @@ async function startServer() {
 
   app.post('/api/tts', withUserKeys, async (req: Request, res: Response) => {
     const rawText = sanitizeText(req.body?.text, 1000);
-    // L'écran garde « - » ; la voix lit les mots liés d'une traite.
-    const cleaned = stripBracketedTags(rawText).replace(/ - /g, ' ');
+    const cleaned = stripBracketedTags(rawText);
     if (!cleaned) {
       res.status(400).json({ error: 'Le texte à prononcer est vide.' });
       return;
