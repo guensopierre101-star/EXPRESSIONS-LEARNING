@@ -28,6 +28,7 @@ import {
   withUserKeys,
 } from './userKeys.ts';
 import type { ApiKeyService } from './userKeys.ts';
+import { findStressMarks } from './stress.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1419,6 +1420,10 @@ async function startServer() {
           : 'Erreur lors de la préparation de la voix du coach.';
       res.status(502).json({ error: message });
     }
+  });
+
+  app.post('/api/stress', (req: Request, res: Response) => {
+    res.json({ marks: findStressMarks(req.body?.words) });
   });
 
   app.post('/api/tts', withUserKeys, async (req: Request, res: Response) => {

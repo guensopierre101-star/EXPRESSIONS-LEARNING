@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import type { User } from 'firebase/auth';
 import {
   ArrowLeft,
@@ -620,10 +620,36 @@ function buildKeyHeaders(keys: UserApiKeys): Record<string, string> {
   return headers;
 }
 
+type StressMarks = Record<string, [number, number]>;
+
+const WORD_PATTERN = /[A-Za-z]+(?:['’][A-Za-z]+)?/g;
+
+/** Texte dont la voyelle accentuée de chaque mot (2 syllabes et plus) est soulignée. */
+function StressText({ text, marks }: { text: string; marks: StressMarks }) {
+  const parts: ReactNode[] = [];
+  let last = 0;
+  for (const match of text.matchAll(WORD_PATTERN)) {
+    const range = marks[match[0].toLowerCase()];
+    if (!range) continue;
+    const start = match.index + range[0];
+    const end = match.index + range[1];
+    parts.push(
+      text.slice(last, start),
+      <span key={start} className="font-bold text-blue-700 underline decoration-2 underline-offset-4">
+        {text.slice(start, end)}
+      </span>
+    );
+    last = end;
+  }
+  parts.push(text.slice(last));
+  return <>{parts}</>;
+}
+
 export default function App() {
   const [expression, setExpression] = useState('');
   const [speaker, setSpeaker] = useState<CoachSpeakerId>(() => readSavedSpeaker());
   const [showTranscript, setShowTranscript] = useState(false);
+  const [stressMarks, setStressMarks] = useState<StressMarks>({});
   const [settingsOpen, setSettingsOpen] = useState(false);
 
   const [isLoading, setIsLoading] = useState(false);
@@ -746,6 +772,35 @@ export default function App() {
       // Ignore storage write errors
     }
   }, [speaker]);
+
+  // Accent des syllabes : les mots affichés sont cherchés dans un dictionnaire de prononciation.
+  const stressWords = Array.from(
+    new Set(
+      `${loadedExpression || ''} ${sentences.map((s) => s.text).join(' ')}`
+        .toLowerCase()
+        .match(WORD_PATTERN) || []
+    )
+  ).join(' ');
+
+  useEffect(() => {
+    if (!stressWords) return;
+    let active = true;
+    fetch('/api/stress', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ words: stressWords.split(' ') }),
+    })
+      .then((response) => response.json())
+      .then((payload: { marks?: StressMarks }) => {
+        if (active) setStressMarks(payload.marks || {});
+      })
+      .catch(() => {
+        // Sans marquage, le texte reste simplement affiché tel quel.
+      });
+    return () => {
+      active = false;
+    };
+  }, [stressWords]);
 
   const isAdmin = isAdminUser(authUser);
   const isAccessApproved = Boolean(authUser && (isAdmin || accessStatus === 'approved'));
@@ -3075,7 +3130,7 @@ export default function App() {
               </h2>
               {loadedExpression && (
                 <p className="font-display text-lg sm:text-xl font-semibold text-slate-900 leading-snug break-words">
-                  “{loadedExpression}”
+                  “<StressText text={loadedExpression} marks={stressMarks} />”
                 </p>
               )}
             </div>
@@ -3168,6 +3223,10 @@ export default function App() {
                     Votre réponse : « {loadedStudentTranscript} »
                   </p>
                 )}
+                <p className="text-xs text-slate-500">
+                  <span className="font-bold text-blue-700 underline decoration-2 underline-offset-4">Souligné</span>{' '}
+                  = syllabe accentuée : dites-la plus fort et plus longtemps.
+                </p>
                 <ul className="space-y-2">
                     {sentences.map((sentence, idx) => {
                       const isActive = activeIndex === idx;
@@ -3185,7 +3244,7 @@ export default function App() {
                           }`}
                         >
                           <p className="text-sm leading-relaxed text-slate-800 flex-1 min-w-0 break-words">
-                            {sentence.text}
+                            <StressText text={sentence.text} marks={stressMarks} />
                           </p>
 
                           <button
