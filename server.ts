@@ -196,7 +196,7 @@ function normalizeCoachScript(raw: string): string {
     .replace(/\n+/g, '. ');
 
   const cleaned = stripBracketedTags(normalizedLines)
-    .replace(/([.!?]["”'’]?)\s*\./g, '$1')
+    .replace(/(?<!\.)([.!?]["”'’]?)\s*\.(?!\.)/g, '$1')
     .replace(/^["']|["']$/g, '')
     .trim();
 
@@ -207,7 +207,7 @@ function splitScriptIntoSentenceTexts(script: string): string[] {
   const cleaned = stripBracketedTags(script);
   if (!cleaned) return [];
   return cleaned
-    .split(/(?<!\b\d)(?<=[.!?])\s+/)
+    .split(/(?<!\b\d)(?<=[.!?])(?<!\.\.\.)\s+/)
     .map((s) => s.trim())
     .filter((s) => s.length > 1);
 }
@@ -321,7 +321,14 @@ Important rules:
 - Put a brief pause after section openings (for example: "Simple Meaning...", "Imagine This...", "Example 1...", "When to Use It...") so the voice breathes calmly between sections and articulates every word clearly instead of rushing.
 - End every sentence cleanly with a period, question mark, or exclamation mark.
 - Use "Example 1:" and "Example 2:" (never bare numbered bullets like "1." or "2.").
-- NEVER use markdown formatting (no **, no *, no #, no bullet points), NEVER write JSON, and NEVER write bracketed tags like [laugh], [chuckle], or [pause].`;
+- NEVER use markdown formatting (no **, no *, no #, no bullet points), NEVER write JSON, and NEVER write bracketed tags like [laugh], [chuckle], or [pause].
+
+LONG SENTENCE RULE (CRITICAL FOR BEGINNERS)
+- Any sentence with more than 8 words MUST be cut into short thought groups with punctuation, placed where the meaning naturally pauses.
+- Use a comma (,) for a small breath, a dash (—) to set apart an explanation, a colon (:) before an explanation or a quote, and three dots (...) for one or two longer, calm pauses.
+- Never change, add, or remove words to do this. Only add punctuation.
+- Example: "People who are forced to work for someone else without getting paid or having freedom." becomes "People who are forced to work... for someone else, without getting paid — or having freedom."
+`;
 
 const GROQ_FAST_CHAT_MODELS = [
   'llama-3.1-8b-instant',
@@ -552,7 +559,14 @@ CRITICAL FORMATTING:
 - Maximum 4 short sentences total (around 45 words total).
 - Never repeat the learner's full text.
 - End every sentence cleanly with a period, question mark, or exclamation mark.
-- Never use markdown (**, *, #), dashes (-), bullets, numbered lists, JSON, or bracketed tags.`;
+- Never use markdown (**, *, #), dashes (-), bullets, numbered lists, JSON, or bracketed tags.
+
+LONG SENTENCE RULE (CRITICAL FOR BEGINNERS)
+- Any sentence with more than 8 words MUST be cut into short thought groups with punctuation, placed where the meaning naturally pauses.
+- Use a comma (,) for a small breath, a dash (—) to set apart an explanation, a colon (:) before an explanation or a quote, and three dots (...) for one or two longer, calm pauses.
+- Never change, add, or remove words to do this. Only add punctuation.
+- Example: "People who are forced to work for someone else without getting paid or having freedom." becomes "People who are forced to work... for someone else, without getting paid — or having freedom."
+`;
 
 function detectAudioMimeType(buffer: Buffer, hintedMime?: string): string {
   if (buffer.length >= 4) {

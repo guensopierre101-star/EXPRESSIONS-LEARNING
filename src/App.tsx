@@ -461,7 +461,7 @@ function splitCoachingParagraphsToSentences(script: string): string[] {
   if (!cleaned) return [];
 
   const rawSentences = cleaned
-    .split(/(?<!\b\d)(?<=[.!?])\s+/)
+    .split(/(?<!\b\d)(?<=[.!?])(?<!\.\.\.)\s+/)
     .map((s) => s.trim())
     .filter((s) => s.length > 1);
 
