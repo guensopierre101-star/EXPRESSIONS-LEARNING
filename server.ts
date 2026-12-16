@@ -149,7 +149,7 @@ function getVoiceOrder(): CoachVoiceEngine[] {
   if (pref === 'auto') {
     return KOKORO_PAUSED
       ? ['supertonic-3', 'edge-neural']
-      : ['supertonic-3', 'edge-neural', 'kokoro'];
+      : ['supertonic-3', 'kokoro', 'edge-neural'];
   }
   return [pref];
 }
