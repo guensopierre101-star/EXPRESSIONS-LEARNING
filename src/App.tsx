@@ -2861,6 +2861,21 @@ export default function App() {
                   </ul>
                 </div>
 
+                <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 space-y-2">
+                  <p className="text-xs font-semibold text-slate-900">Nom de domaine (optionnel)</p>
+                  <p className="text-xs text-slate-700">
+                    Un nom de domaine, par exemple « monsite.com », remplace l’adresse onrender.com dans le lien. Il s’achète une fois par an sur un site comme Namecheap, puis on le connecte à Render (Settings → Custom Domains).
+                  </p>
+                  <a
+                    href="https://www.namecheap.com/"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex min-h-[36px] items-center rounded-lg bg-slate-900 px-3 text-xs font-semibold text-white hover:bg-slate-700"
+                  >
+                    Ouvrir Namecheap
+                  </a>
+                </div>
+
                 {managedRequests.length === 0 ? (
                   <p className="text-xs text-slate-500 bg-slate-50 border border-slate-200 rounded-xl px-3.5 py-3">
                     Aucune demande d’utilisateur pour le moment. Lorsqu’une autre personne se connectera avec son email Google, elle apparaîtra ici pour validation.
