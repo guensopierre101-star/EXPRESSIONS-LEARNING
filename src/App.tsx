@@ -582,6 +582,7 @@ export default function App() {
   const [expression, setExpression] = useState('');
   const [speaker, setSpeaker] = useState<CoachSpeakerId>(() => readSavedSpeaker());
   const [showTranscript, setShowTranscript] = useState(false);
+  const [appLinkCopied, setAppLinkCopied] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<'voice' | 'keys'>('voice');
 
@@ -2822,6 +2823,42 @@ export default function App() {
                   <span className="text-xs font-medium text-slate-600 bg-slate-100 px-2.5 py-1 rounded-lg">
                     {pendingRequestsCount} en attente · {managedRequests.length} total
                   </span>
+                </div>
+
+                <div className="rounded-xl border border-blue-200 bg-blue-50 p-3.5 space-y-2.5">
+                  <p className="text-xs font-semibold text-blue-900">Lien de l’app à partager</p>
+                  <div className="flex items-center gap-2">
+                    <input
+                      readOnly
+                      value={window.location.origin}
+                      onFocus={(e) => e.currentTarget.select()}
+                      className="min-w-0 flex-1 rounded-lg border border-blue-200 bg-white px-3 py-2 text-xs text-slate-900"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void navigator.clipboard
+                          ?.writeText(window.location.origin)
+                          .then(() => {
+                            setAppLinkCopied(true);
+                            window.setTimeout(() => setAppLinkCopied(false), 2000);
+                          })
+                          .catch(() => {});
+                      }}
+                      className="min-h-[36px] shrink-0 rounded-lg bg-blue-600 px-3 text-xs font-semibold text-white hover:bg-blue-700"
+                    >
+                      {appLinkCopied ? 'Copié ✓' : 'Copier'}
+                    </button>
+                  </div>
+                  <ul className="space-y-1 text-xs text-slate-700">
+                    <li>
+                      <span className="font-semibold">Android :</span> ouvrir dans Chrome, puis « Installer l’application ».
+                    </li>
+                    <li>
+                      <span className="font-semibold">iPhone :</span> ouvrir dans Safari, puis Partager → « Sur l’écran d’accueil ».
+                    </li>
+                    <li>Ensuite, validez la demande de la personne ci-dessous.</li>
+                  </ul>
                 </div>
 
                 {managedRequests.length === 0 ? (
