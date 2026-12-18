@@ -10,7 +10,6 @@ export type RequestApiKeys = Partial<Record<ApiKeyService, string>>;
 export type BrainEngine = 'auto' | 'groq' | 'gemini';
 export type VoiceEngineChoice =
   | 'auto'
-  | 'supertonic-3'
   | 'edge-neural'
   | 'kokoro';
 
@@ -24,7 +23,6 @@ interface RequestContext {
 const BRAIN_VALUES: readonly BrainEngine[] = ['auto', 'groq', 'gemini'];
 const VOICE_VALUES: readonly VoiceEngineChoice[] = [
   'auto',
-  'supertonic-3',
   'edge-neural',
   'kokoro',
 ];

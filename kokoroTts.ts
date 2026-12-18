@@ -1,4 +1,3 @@
-import { Worker } from 'node:worker_threads';
 import { Client } from '@gradio/client';
 import {
   DEFAULT_COACH_SPEAKER,
@@ -10,9 +9,8 @@ import type { CoachVoiceSpeaker } from './coachSpeechUtils.ts';
 export type KokoroVoiceId = 'af_bella' | 'am_michael';
 
 export const KOKORO_PAUSED = false;
-const KOKORO_CPU_VOICE_SPACE = 'ysharma/Make_Custom_Voices_With_KokoroTTS';
-const PAUSE_REMOTE_KOKORO_SPACE = false;
-const KOKORO_REMOTE_ONLY = true;
+const KOKORO_PRIMARY_SPACE = 'Pendrokar/Kokoro-TTS';
+const KOKORO_BACKUP_SPACE = 'ysharma/Make_Custom_Voices_With_KokoroTTS';
 const MAX_KOKORO_CACHE = 240;
 
 const SPEAKER_TO_KOKORO_VOICE: Record<CoachVoiceSpeaker, KokoroVoiceId> = {
@@ -29,71 +27,7 @@ export interface KokoroSynthesisResult {
 }
 
 const kokoroAudioCache = new Map<string, KokoroSynthesisResult>();
-let localWorker: Worker | null = null;
-let localWorkerSeq = 0;
-const localWorkerPending = new Map<
-  number,
-  { resolve: (buf: Buffer) => void; reject: (err: Error) => void }
->();
-let localInferenceQueue: Promise<void> = Promise.resolve();
-let localInFlightCount = 0;
 const clientPromises = new Map<string, Promise<Client>>();
-const spaceInFlightCount = new Map<string, number>();
-
-function rejectAllPendingWorkerRequests(reason: string): void {
-  for (const [id, pending] of localWorkerPending.entries()) {
-    localWorkerPending.delete(id);
-    pending.reject(new Error(reason));
-  }
-}
-
-function getLocalKokoroWorker(): Worker {
-  if (!localWorker) {
-    const worker = new Worker(new URL('./kokoroLocalWorker.mjs', import.meta.url));
-    worker.on(
-      'message',
-      (msg: { id?: number; ok?: boolean; wavBytes?: Uint8Array; error?: string }) => {
-        if (typeof msg?.id !== 'number') return;
-        const pending = localWorkerPending.get(msg.id);
-        if (!pending) return;
-        localWorkerPending.delete(msg.id);
-        if (msg.ok && msg.wavBytes) {
-          pending.resolve(Buffer.from(msg.wavBytes));
-        } else {
-          pending.reject(new Error(msg.error || 'Erreur worker local Kokoro q8'));
-        }
-      }
-    );
-    worker.on('error', (err) => {
-      if (localWorker === worker) {
-        localWorker = null;
-      }
-      rejectAllPendingWorkerRequests(err instanceof Error ? err.message : String(err));
-    });
-    worker.on('exit', (code) => {
-      if (localWorker === worker) {
-        localWorker = null;
-      }
-      if (code !== 0) {
-        rejectAllPendingWorkerRequests(`Worker local Kokoro arrêté (code ${code})`);
-      }
-    });
-    localWorker = worker;
-  }
-  return localWorker;
-}
-
-function enqueueLocalKokoro<T>(task: () => Promise<T>): Promise<T> {
-  localInFlightCount += 1;
-  const next = localInferenceQueue.then(task, task);
-  localInferenceQueue = next.then(
-    () => undefined,
-    () => undefined
-  );
-  return next.finally(() => {
-    localInFlightCount = Math.max(0, localInFlightCount - 1);
-  });
-}
 
 function getSpaceClient(spaceId: string): Promise<Client> {
   let pending = clientPromises.get(spaceId);
@@ -125,33 +59,12 @@ function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): 
   });
 }
 
-async function synthesizeLocalKokoro(
-  cleanText: string,
-  voice: KokoroVoiceId,
-  speed: number,
-  timeoutMs: number
-): Promise<Buffer> {
-  return enqueueLocalKokoro(() =>
-    withTimeout(
-      new Promise<Buffer>((resolve, reject) => {
-        const worker = getLocalKokoroWorker();
-        const id = ++localWorkerSeq;
-        localWorkerPending.set(id, { resolve, reject });
-        worker.postMessage({ id, cleanText, voice, speed });
-      }),
-      timeoutMs,
-      'Synthèse locale Kokoro q8 expirée'
-    )
-  );
-}
-
 async function predictOnSpace(
   spaceId: string,
   endpoint: string,
   params: Record<string, unknown>,
   timeoutMs: number
 ): Promise<string> {
-  spaceInFlightCount.set(spaceId, (spaceInFlightCount.get(spaceId) ?? 0) + 1);
   try {
     const client = await withTimeout(
       getSpaceClient(spaceId),
@@ -176,8 +89,6 @@ async function predictOnSpace(
       resetSpaceClient(spaceId);
     }
     throw err;
-  } finally {
-    spaceInFlightCount.set(spaceId, Math.max(0, (spaceInFlightCount.get(spaceId) ?? 1) - 1));
   }
 }
 
@@ -366,6 +277,7 @@ export async function synthesizeWithKokoroTts(options: {
   speaker?: CoachVoiceSpeaker;
   speed?: number;
   timeoutMs?: number;
+  bypassCache?: boolean;
 }): Promise<KokoroSynthesisResult> {
   if (KOKORO_PAUSED) {
     throw new Error('Kokoro est actuellement en pause.');
@@ -383,71 +295,54 @@ export async function synthesizeWithKokoroTts(options: {
       : 0.9;
   const cacheKey = `${voice}::${speed.toFixed(2)}::${cleanText}`;
 
-  const cached = kokoroAudioCache.get(cacheKey);
+  const cached = !options.bypassCache ? kokoroAudioCache.get(cacheKey) : undefined;
   if (cached) {
     return cached;
   }
 
   const timeoutMs = options.timeoutMs ?? 45000;
   const deadlineMs = Date.now() + timeoutMs;
-  const errors: string[] = [];
-  let buffer: Buffer | null = null;
-  let mimeType = 'audio/wav';
+  let url: string | null = null;
 
-  const voiceSpaceBusy = spaceInFlightCount.get(KOKORO_CPU_VOICE_SPACE) ?? 0;
-  const preferLocalFirst = voiceSpaceBusy >= 1 && localInFlightCount === 0;
+  try {
+    const primaryCapMs = Math.min(Math.max(4000, deadlineMs - Date.now()), 12000);
+    url = await predictOnSpace(
+      KOKORO_PRIMARY_SPACE,
+      '/generate_first',
+      {
+        text: cleanText,
+        voice,
+        speed,
+        use_gpu: false,
+        lang: 'en-us',
+      },
+      primaryCapMs
+    );
+  } catch {
+    url = null;
+  }
 
-  const tryRemoteVoiceSpace = async (): Promise<{ buffer: Buffer; mimeType: string }> => {
-    const remaining = deadlineMs - Date.now();
-    if (remaining < 1500) {
-      throw new Error('Budget de temps Kokoro distant épuisé.');
-    }
-    const capMs = Math.min(remaining, 15000);
-    const url = await predictOnSpace(
-      KOKORO_CPU_VOICE_SPACE,
+  if (!url) {
+    const remainingMs = Math.max(4000, deadlineMs - Date.now());
+    const backupCapMs = Math.min(remainingMs, 18000);
+    url = await predictOnSpace(
+      KOKORO_BACKUP_SPACE,
       '/text_to_speech',
       {
         text: cleanText,
         formula: `1.0 * ${voice}`,
       },
-      capMs
+      backupCapMs
     );
-    const dlCapMs = Math.min(Math.max(2000, deadlineMs - Date.now()), 5000);
-    return downloadAudioFromUrl(url, dlCapMs);
-  };
-
-  const tryLocalQ8 = async (): Promise<{ buffer: Buffer; mimeType: string }> => {
-    const remaining = deadlineMs - Date.now();
-    if (remaining < 2200) {
-      throw new Error('Budget de temps local Kokoro q8 épuisé.');
-    }
-    const localCapMs = Math.min(remaining, 35000);
-    const localBuf = await synthesizeLocalKokoro(cleanText, voice, speed, localCapMs);
-    return { buffer: localBuf, mimeType: 'audio/wav' };
-  };
-
-  const workers = KOKORO_REMOTE_ONLY
-    ? [tryRemoteVoiceSpace]
-    : PAUSE_REMOTE_KOKORO_SPACE
-      ? [tryLocalQ8]
-      : preferLocalFirst
-        ? [tryLocalQ8, tryRemoteVoiceSpace]
-        : [tryRemoteVoiceSpace, tryLocalQ8];
-
-  for (const worker of workers) {
-    if (buffer) break;
-    if (deadlineMs - Date.now() < 1200) break;
-    try {
-      const out = await worker();
-      buffer = out.buffer;
-      mimeType = out.mimeType;
-    } catch (err) {
-      errors.push(err instanceof Error ? err.message : String(err));
-    }
   }
 
+  const dlCapMs = Math.min(Math.max(2000, deadlineMs - Date.now()), 6000);
+  const downloaded = await downloadAudioFromUrl(url, dlCapMs);
+  let buffer = downloaded.buffer;
+  const mimeType = downloaded.mimeType;
+
   if (!buffer || buffer.length < 128) {
-    throw new Error(errors[errors.length - 1] || 'Flux audio Kokoro vide ou invalide.');
+    throw new Error('Flux audio Kokoro vide ou invalide.');
   }
 
   if (mimeType === 'audio/wav') {
@@ -474,15 +369,7 @@ export async function synthesizeWithKokoroTts(options: {
 
 setTimeout(() => {
   if (KOKORO_PAUSED) return;
-  if (!PAUSE_REMOTE_KOKORO_SPACE) {
-    void getSpaceClient(KOKORO_CPU_VOICE_SPACE).catch(() => {
-      // Ignore background pre-connect error; lazy connect retries on demand
-    });
-  }
-
-  if (!KOKORO_REMOTE_ONLY) {
-    void synthesizeLocalKokoro('Hi.', 'am_michael', 0.94, 30000).catch(() => {
-      // Ignore background local warmup failure
-    });
-  }
+  void getSpaceClient(KOKORO_PRIMARY_SPACE).catch(() => {
+    // Ignore background pre-connect error; lazy connect retries on demand
+  });
 }, 250);

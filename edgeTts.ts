@@ -3,7 +3,16 @@ import WebSocket from 'ws';
 
 export type EdgeVoiceId =
   | 'en-US-AndrewMultilingualNeural'
+  | 'en-US-BrianMultilingualNeural'
+  | 'en-US-GuyNeural'
+  | 'en-US-ChristopherNeural'
+  | 'en-US-SteffanNeural'
+  | 'en-GB-RyanNeural'
   | 'en-US-AvaMultilingualNeural'
+  | 'en-US-EmmaMultilingualNeural'
+  | 'en-US-AriaNeural'
+  | 'en-US-JennyNeural'
+  | 'en-US-MichelleNeural'
   | 'en-GB-SoniaNeural';
 
 type InternalEdgeVoiceId =
@@ -15,7 +24,16 @@ export const DEFAULT_EDGE_VOICE: EdgeVoiceId = 'en-US-AndrewMultilingualNeural';
 
 export const ALLOWED_EDGE_VOICES: ReadonlySet<EdgeVoiceId> = new Set([
   'en-US-AndrewMultilingualNeural',
+  'en-US-BrianMultilingualNeural',
+  'en-US-GuyNeural',
+  'en-US-ChristopherNeural',
+  'en-US-SteffanNeural',
+  'en-GB-RyanNeural',
   'en-US-AvaMultilingualNeural',
+  'en-US-EmmaMultilingualNeural',
+  'en-US-AriaNeural',
+  'en-US-JennyNeural',
+  'en-US-MichelleNeural',
   'en-GB-SoniaNeural',
 ]);
 
@@ -543,15 +561,28 @@ function getVoiceAttemptSequence(
         { voice: 'en-US-AndrewMultilingualNeural', timeoutMs: 10000 },
         { voice: 'en-US-AndrewNeural', timeoutMs: 10000 },
       ];
+    case 'en-US-BrianMultilingualNeural':
+    case 'en-US-GuyNeural':
+    case 'en-US-ChristopherNeural':
+    case 'en-US-SteffanNeural':
+    case 'en-GB-RyanNeural':
+      return [
+        { voice: preferred, timeoutMs: 10000 },
+        { voice: 'en-US-AndrewMultilingualNeural', timeoutMs: 10000 },
+      ];
     case 'en-US-AvaMultilingualNeural':
       return [
         { voice: 'en-US-AvaMultilingualNeural', timeoutMs: 10000 },
         { voice: 'en-US-AvaNeural', timeoutMs: 10000 },
       ];
+    case 'en-US-EmmaMultilingualNeural':
+    case 'en-US-AriaNeural':
+    case 'en-US-JennyNeural':
+    case 'en-US-MichelleNeural':
     case 'en-GB-SoniaNeural':
       return [
-        { voice: 'en-GB-SoniaNeural', timeoutMs: 10000 },
-        { voice: 'en-GB-SoniaNeural', timeoutMs: 10000 },
+        { voice: preferred, timeoutMs: 10000 },
+        { voice: 'en-US-AvaMultilingualNeural', timeoutMs: 10000 },
       ];
   }
 }

@@ -65,7 +65,51 @@ type CoachSpeakerId =
   | 'F5'
   | 'aura-2-apollo-en'
   | 'aura-2-thalia-en';
-type VoiceEngine = 'supertonic-3' | 'edge-neural' | 'kokoro';
+type VoiceEngine = 'edge-neural' | 'kokoro';
+type BrainEngineChoice = 'auto' | 'gemini' | 'groq';
+type VoiceEngineChoice = 'auto' | 'edge-neural' | 'kokoro';
+
+interface EnginePrefs {
+  brain: BrainEngineChoice;
+  voice: VoiceEngineChoice;
+}
+
+const ENGINE_PREFS_STORAGE_KEY = 'expression_coach_engine_prefs';
+
+function readSavedEnginePrefs(): EnginePrefs {
+  try {
+    const raw = window.localStorage.getItem(ENGINE_PREFS_STORAGE_KEY);
+    if (!raw) return { brain: 'auto', voice: 'auto' };
+    const parsed = JSON.parse(raw) as Partial<EnginePrefs>;
+    const brain: BrainEngineChoice =
+      parsed.brain === 'gemini' || parsed.brain === 'groq' ? parsed.brain : 'auto';
+    const voice: VoiceEngineChoice =
+      parsed.voice === 'edge-neural' || parsed.voice === 'kokoro'
+        ? parsed.voice
+        : 'auto';
+    return { brain, voice };
+  } catch {
+    return { brain: 'auto', voice: 'auto' };
+  }
+}
+
+const BRAIN_ENGINE_OPTIONS: ReadonlyArray<{
+  value: BrainEngineChoice;
+  label: string;
+}> = [
+  { value: 'auto', label: 'Automatique' },
+  { value: 'gemini', label: 'Gemini (ROOD)' },
+  { value: 'groq', label: 'Groq (KALHALHA)' },
+];
+
+const VOICE_ENGINE_OPTIONS: ReadonlyArray<{
+  value: VoiceEngineChoice;
+  label: string;
+}> = [
+  { value: 'auto', label: 'Automatique' },
+  { value: 'kokoro', label: 'Kokoro (MYSTRALSON)' },
+  { value: 'edge-neural', label: 'Edge (SHANA)' },
+];
 
 const MIN_PLAYBACK_RATE = 0.5;
 const MAX_PLAYBACK_RATE = 2;
@@ -191,7 +235,6 @@ function getSpeechRecognitionConstructor(): SpeechRecognitionCtor | null {
 }
 
 function formatVoiceEngineLabel(engine: VoiceEngine): string {
-  if (engine === 'supertonic-3') return 'WENDEL';
   if (engine === 'kokoro') return 'MYSTRALSON';
   return 'SHANA';
 }
@@ -484,9 +527,28 @@ function splitCoachingParagraphsToSentences(script: string): string[] {
     .map((s) => s.trim())
     .filter((s) => s.length > 1 && /[A-Za-z0-9]/.test(s));
 
-  const chunks: string[] = [];
+  const splitPieces: string[] = [];
   for (const sentence of rawSentences) {
-    chunks.push(...splitLongTextNatural(sentence, 155));
+    splitPieces.push(...splitLongTextNatural(sentence, 165));
+  }
+
+  // Shape chunks so chunk 0 gives ~9-10s of audio runway, chunk 1 synthesizes fast (~5s <= 115ch),
+  // and chunks 2+ stay in the ~165ch sweet spot (~6s synth vs ~9-10s audio) so playback never outruns TTS.
+  const chunks: string[] = [];
+  let current = '';
+  for (const piece of splitPieces) {
+    const maxChunkLen = chunks.length === 0 ? 170 : chunks.length === 1 ? 115 : 165;
+    if (!current) {
+      current = piece;
+    } else if (current.length + 1 + piece.length <= maxChunkLen) {
+      current = `${current} ${piece}`;
+    } else {
+      chunks.push(current);
+      current = piece;
+    }
+  }
+  if (current) {
+    chunks.push(current);
   }
   return chunks;
 }
@@ -517,57 +579,14 @@ const API_KEY_FIELDS: {
   },
 ];
 
-type BrainChoice = 'gemini' | 'groq';
-type VoiceChoice = 'supertonic-3' | 'edge-neural' | 'kokoro';
-
-interface EnginePrefs {
-  auto: boolean;
-  brain: BrainChoice;
-  voice: VoiceChoice;
-}
-
-const ENGINE_PREFS_STORAGE_KEY = 'expression_coach_engines';
-const DEFAULT_ENGINE_PREFS: EnginePrefs = { auto: true, brain: 'gemini', voice: 'supertonic-3' };
-
-const BRAIN_OPTIONS: { id: BrainChoice; name: string; key: ApiKeyService }[] = [
-  { id: 'gemini', name: 'ROOD', key: 'gemini' },
-  { id: 'groq', name: 'KALHALHA', key: 'groq' },
-];
-
-const VOICE_OPTIONS: {
-  id: VoiceChoice;
-  name: string;
-}[] = [
-  { id: 'supertonic-3', name: 'WENDEL' },
-  { id: 'edge-neural', name: 'SHANA' },
-  { id: 'kokoro', name: 'MYSTRALSON' },
-];
-
-function readEnginePrefs(): EnginePrefs {
-  try {
-    const raw = window.localStorage.getItem(ENGINE_PREFS_STORAGE_KEY);
-    if (!raw) return DEFAULT_ENGINE_PREFS;
-    const parsed = JSON.parse(raw) as Partial<EnginePrefs>;
-    const savedVoice = parsed.voice;
-    return {
-      auto: parsed.auto !== false,
-      brain: BRAIN_OPTIONS.some((o) => o.id === parsed.brain)
-        ? (parsed.brain as BrainChoice)
-        : DEFAULT_ENGINE_PREFS.brain,
-      voice: VOICE_OPTIONS.some((o) => o.id === savedVoice)
-        ? (savedVoice as VoiceChoice)
-        : DEFAULT_ENGINE_PREFS.voice,
-    };
-  } catch {
-    return DEFAULT_ENGINE_PREFS;
-  }
-}
-
-function buildRequestHeaders(keys: UserApiKeys, prefs: EnginePrefs): Record<string, string> {
+function buildRequestHeaders(
+  keys: UserApiKeys,
+  prefs: EnginePrefs = { brain: 'auto', voice: 'auto' }
+): Record<string, string> {
   return {
     ...buildKeyHeaders(keys),
-    'x-brain-engine': prefs.auto ? 'auto' : prefs.brain,
-    'x-voice-engine': prefs.auto ? 'auto' : prefs.voice,
+    'x-brain-engine': prefs.brain,
+    'x-voice-engine': prefs.voice,
   };
 }
 
@@ -585,6 +604,9 @@ export default function App() {
   const [appLinkCopied, setAppLinkCopied] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<'voice' | 'keys'>('voice');
+  const [openEngineInfo, setOpenEngineInfo] = useState<'brain' | 'voice' | null>(null);
+  const [enginePrefs, setEnginePrefs] = useState<EnginePrefs>(() => readSavedEnginePrefs());
+  const enginePrefsRef = useRef<EnginePrefs>(enginePrefs);
 
   const [isLoading, setIsLoading] = useState(false);
   const [isCorrecting, setIsCorrecting] = useState(false);
@@ -596,13 +618,15 @@ export default function App() {
   const [showWebSpeechFallback, setShowWebSpeechFallback] = useState(false);
   const [recordingSeconds, setRecordingSeconds] = useState(0);
   const [loadingSentenceIndex, setLoadingSentenceIndex] = useState<number | null>(null);
+  const [busyRetryMessage, setBusyRetryMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const lastRetryActionRef = useRef<(() => Promise<void>) | null>(null);
 
   const [loadedExpression, setLoadedExpression] = useState<string | null>(null);
   const [loadedSessionType, setLoadedSessionType] = useState<'coach' | 'correction'>('coach');
   const [loadedStudentTranscript, setLoadedStudentTranscript] = useState<string | null>(null);
   const [loadedSpeaker, setLoadedSpeaker] = useState<CoachSpeakerId>(DEFAULT_SPEAKER);
-  const [loadedEngine, setLoadedEngine] = useState<VoiceEngine>('supertonic-3');
+  const [loadedEngine, setLoadedEngine] = useState<VoiceEngine>('kokoro');
   const [fullAudioBase64, setFullAudioBase64] = useState<string | null>(null);
   const [sentences, setSentences] = useState<CoachSentence[]>([]);
   const [activeIndex, setActiveIndex] = useState<number | null>(null);
@@ -629,8 +653,8 @@ export default function App() {
   const [adminActionUid, setAdminActionUid] = useState<string | null>(null);
   const [userKeys, setUserKeys] = useState<UserApiKeys>({});
   const userKeysRef = useRef<UserApiKeys>({});
-  const [enginePrefs, setEnginePrefs] = useState<EnginePrefs>(() => readEnginePrefs());
-  const enginePrefsRef = useRef<EnginePrefs>(enginePrefs);
+  const warmedBrainKeysRef = useRef<string>('');
+  const [isBrainWarming, setIsBrainWarming] = useState(false);
   const [keysLoaded, setKeysLoaded] = useState(false);
   const [keyDrafts, setKeyDrafts] = useState<UserApiKeys>({});
   const [keyTests, setKeyTests] = useState<
@@ -712,6 +736,34 @@ export default function App() {
       // Ignore storage write errors
     }
   }, [speaker]);
+
+  useEffect(() => {
+    enginePrefsRef.current = enginePrefs;
+    try {
+      window.localStorage.setItem(ENGINE_PREFS_STORAGE_KEY, JSON.stringify(enginePrefs));
+    } catch {
+      // Ignore storage write errors
+    }
+  }, [enginePrefs]);
+
+  const updateBrainEngine = (brain: BrainEngineChoice) => {
+    setEnginePrefs((prev) => {
+      const next = { ...prev, brain };
+      enginePrefsRef.current = next;
+      return next;
+    });
+    lessonCacheRef.current.clear();
+  };
+
+  const updateVoiceEngine = (voice: VoiceEngineChoice) => {
+    setEnginePrefs((prev) => {
+      const next = { ...prev, voice };
+      enginePrefsRef.current = next;
+      return next;
+    });
+    lessonCacheRef.current.clear();
+    sentenceCacheRef.current.clear();
+  };
 
   const isAdmin = isAdminUser(authUser);
   const isAccessApproved = Boolean(authUser && (isAdmin || accessStatus === 'approved'));
@@ -877,20 +929,40 @@ export default function App() {
     };
   }, [authUser, isAccessApproved]);
 
-  const updateEnginePrefs = (patch: Partial<EnginePrefs>) => {
-    const next = { ...enginePrefsRef.current, ...patch };
-    enginePrefsRef.current = next;
-    setEnginePrefs(next);
-    try {
-      window.localStorage.setItem(ENGINE_PREFS_STORAGE_KEY, JSON.stringify(next));
-    } catch {
-      // Ignore storage access errors
+  useEffect(() => {
+    const groqTail = userKeys.groq ? userKeys.groq.slice(-6) : '';
+    const geminiTail = userKeys.gemini ? userKeys.gemini.slice(-6) : '';
+    if (!groqTail && !geminiTail) {
+      setIsBrainWarming(false);
+      return;
     }
-    // Le moteur change : les leçons et audios mis en cache par l'ancien moteur ne doivent plus être réutilisés.
-    lessonCacheRef.current.clear();
-    sentenceCacheRef.current.clear();
-    inFlightSentenceRef.current.clear();
-  };
+    const fingerprint = `${groqTail}::${geminiTail}`;
+    if (warmedBrainKeysRef.current === fingerprint) return;
+    warmedBrainKeysRef.current = fingerprint;
+
+    let active = true;
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 12000);
+    setIsBrainWarming(true);
+    void fetch('/api/brain-warmup', {
+      method: 'POST',
+      headers: buildRequestHeaders(userKeys, enginePrefsRef.current),
+      signal: controller.signal,
+    })
+      .catch(() => {
+        // Ignore silent startup model check error
+      })
+      .finally(() => {
+        window.clearTimeout(timer);
+        if (active) setIsBrainWarming(false);
+      });
+
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [userKeys]);
 
   const handleTestKey = async (service: ApiKeyService) => {
     const key = (keyDrafts[service] || '').trim();
@@ -1250,10 +1322,11 @@ export default function App() {
         if (
           !attempt ||
           (!attempt.response.ok &&
-            attempt.response.status >= 500 &&
-            !attempt.payload.error)
+            (attempt.response.status === 429 || attempt.response.status >= 500))
         ) {
-          await new Promise((r) => setTimeout(r, 450));
+          const waitMs =
+            attempt?.response.status === 429 || attempt?.response.status === 503 ? 1200 : 450;
+          await new Promise((r) => setTimeout(r, waitMs));
           attempt = await requestOnce();
         }
 
@@ -1266,11 +1339,7 @@ export default function App() {
         }
 
         const resolvedEngine: VoiceEngine =
-          payload.engine === 'edge-neural'
-            ? 'edge-neural'
-            : payload.engine === 'kokoro'
-              ? 'kokoro'
-              : 'supertonic-3';
+          payload.engine === 'kokoro' ? 'kokoro' : 'edge-neural';
         const result: CachedSentenceAudio = {
           audioBase64: payload.audioBase64,
           mimeType: payload.mimeType,
@@ -1318,14 +1387,45 @@ export default function App() {
   );
 
   const prefetchRemainingSentences = useCallback(
-    async (
+    (
       sessionId: number,
       sentenceTexts: string[],
       targetSpeaker: CoachSpeakerId,
       lessonCacheKey: string,
       lessonEngine: VoiceEngine,
-      targetSpeed: number = playbackRateRef.current
-    ) => {
+      targetSpeed: number = playbackRateRef.current,
+      bufferCount: number = sentenceTexts.length
+    ): Promise<void> => {
+      const targetReady = Math.min(sentenceTexts.length, Math.max(1, bufferCount));
+      const attemptedIndices = new Set<number>([0]);
+      let settledBuffer = false;
+      let resolveBuffer!: () => void;
+      const bufferPromise = new Promise<void>((resolve) => {
+        resolveBuffer = resolve;
+      });
+
+      const checkBufferReady = () => {
+        if (settledBuffer) return;
+        if (prefetchSessionRef.current !== sessionId) {
+          settledBuffer = true;
+          resolveBuffer();
+          return;
+        }
+        let allPrefixDone = true;
+        for (let i = 0; i < targetReady; i += 1) {
+          if (!sentencesRef.current[i]?.audioBase64 && !attemptedIndices.has(i)) {
+            allPrefixDone = false;
+            break;
+          }
+        }
+        if (allPrefixDone) {
+          settledBuffer = true;
+          resolveBuffer();
+        }
+      };
+
+      checkBufferReady();
+
       const attachAt = async (idx: number) => {
         if (idx >= sentenceTexts.length || prefetchSessionRef.current !== sessionId) return;
         const text = sentenceTexts[idx];
@@ -1335,11 +1435,14 @@ export default function App() {
           attachSentenceAudio(idx, text, audio, targetSpeaker, targetSpeed);
         } catch {
           // Keep silent during background prefetch; on-demand playback handles retries
+        } finally {
+          attemptedIndices.add(idx);
+          checkBufferReady();
         }
       };
 
-      // Worker 1 attaches pre-started sentence 1 then continues on 2+;
-      // Worker 2 starts immediately on sentence 2+ so 2 requests stay in-flight smoothly
+      // Use a single sequential worker for Kokoro so chunk 1 arrives as fast
+      // as possible without queue contention; Edge neural scales safely with 2 workers.
       let nextCursor = 2;
       const runQueueWorker = async (startWithSecond: boolean) => {
         if (startWithSecond && sentenceTexts.length > 1) {
@@ -1353,18 +1456,29 @@ export default function App() {
         }
       };
 
-      await Promise.all([runQueueWorker(true), runQueueWorker(false)]);
+      const workers =
+        lessonEngine === 'edge-neural'
+          ? [runQueueWorker(true), runQueueWorker(false)]
+          : [runQueueWorker(true)];
 
-      if (prefetchSessionRef.current === sessionId) {
-        const snapshot = sentencesRef.current;
-        if (lessonCacheKey && snapshot.length > 0 && snapshot.every((s) => Boolean(s.audioBase64))) {
-          lessonCacheRef.current.set(lessonCacheKey, {
-            engine: lessonEngine,
-            speaker: targetSpeaker,
-            sentences: snapshot,
-          });
+      void Promise.all(workers).then(() => {
+        if (!settledBuffer) {
+          settledBuffer = true;
+          resolveBuffer();
         }
-      }
+        if (prefetchSessionRef.current === sessionId) {
+          const snapshot = sentencesRef.current;
+          if (lessonCacheKey && snapshot.length > 0 && snapshot.every((s) => Boolean(s.audioBase64))) {
+            lessonCacheRef.current.set(lessonCacheKey, {
+              engine: lessonEngine,
+              speaker: targetSpeaker,
+              sentences: snapshot,
+            });
+          }
+        }
+      });
+
+      return bufferPromise;
     },
     [attachSentenceAudio, fetchSentenceAudio]
   );
@@ -1431,7 +1545,8 @@ export default function App() {
   );
 
   const startExpressionLesson = async (rawExpr: string) => {
-    if (isLoading || isCorrecting || isRecording || loadingSentenceIndex !== null) return;
+    if (isBrainWarming || isLoading || isCorrecting || isRecording || loadingSentenceIndex !== null)
+      return;
 
     const cleaned = rawExpr.trim().replace(/\s+/g, ' ');
     if (cleaned.length < 1) {
@@ -1441,6 +1556,8 @@ export default function App() {
 
     setExpression(cleaned);
     setError(null);
+    setBusyRetryMessage(null);
+    lastRetryActionRef.current = () => startExpressionLesson(cleaned);
     setSettingsOpen(false);
     setHistoryOpen(false);
     setHistoryMenuOpen(false);
@@ -1456,6 +1573,7 @@ export default function App() {
     const cacheKey = `${speaker}::${cleaned.toLowerCase()}`;
     const cached = lessonCacheRef.current.get(cacheKey);
     if (cached) {
+      lastRetryActionRef.current = null;
       recordPracticeEntry(cleaned, cached.speaker);
       await applyLessonPayload(cleaned, cached);
       return;
@@ -1493,10 +1611,19 @@ export default function App() {
       let attempt = await requestCoachScript().catch(() => null);
       if (
         !attempt ||
+        attempt.response.status === 429 ||
+        attempt.response.status === 503 ||
         (!attempt.response.ok && attempt.response.status >= 500 && !attempt.scriptPayload.error)
       ) {
-        await new Promise((r) => setTimeout(r, 450));
+        const isBusyCode =
+          attempt?.response.status === 429 || attempt?.response.status === 503;
+        if (isBusyCode) {
+          setBusyRetryMessage('Serveur occupé, nouvelle tentative en cours...');
+        }
+        await new Promise((r) => setTimeout(r, isBusyCode ? 1800 : 450));
+        if (prefetchSessionRef.current !== sessionId) return;
         attempt = await requestCoachScript();
+        setBusyRetryMessage(null);
       }
 
       const { response, scriptPayload } = attempt;
@@ -1514,11 +1641,7 @@ export default function App() {
 
       const resolvedSpeaker = scriptPayload.speaker || speaker;
       const activeSpeed = playbackRateRef.current;
-      const firstAudioPromise = fetchSentenceAudio(sentenceTexts[0], resolvedSpeaker, activeSpeed);
-      if (sentenceTexts.length > 1) {
-        void fetchSentenceAudio(sentenceTexts[1], resolvedSpeaker, activeSpeed).catch(() => {});
-      }
-      const firstAudio = await firstAudioPromise;
+      const firstAudio = await fetchSentenceAudio(sentenceTexts[0], resolvedSpeaker, activeSpeed);
 
       if (prefetchSessionRef.current !== sessionId) return;
 
@@ -1563,6 +1686,7 @@ export default function App() {
       setShowTranscript(false);
       recordPracticeEntry(cleaned, resolvedSpeaker);
 
+      setIsLoading(false);
       if (initialSentences.every((s) => Boolean(s.audioBase64))) {
         lessonCacheRef.current.set(cacheKey, {
           engine: firstAudio.engine,
@@ -1570,6 +1694,7 @@ export default function App() {
           sentences: initialSentences,
         });
       } else {
+        setIsAudioLoading(false);
         void prefetchRemainingSentences(
           sessionId,
           sentenceTexts,
@@ -1580,10 +1705,15 @@ export default function App() {
         );
       }
 
+      lastRetryActionRef.current = null;
       await playAudioSource(firstAudio.audioBase64, 'sequence', 0, true);
     } catch (err) {
+      setIsAudioLoading(false);
+      setBusyRetryMessage(null);
       setError(err instanceof Error ? err.message : 'Erreur lors de la génération vocale.');
     } finally {
+      setBusyRetryMessage(null);
+      setIsAudioLoading(false);
       setIsLoading(false);
     }
   };
@@ -1603,6 +1733,8 @@ export default function App() {
     sequenceAdvanceTokenRef.current += 1;
 
     setError(null);
+    setBusyRetryMessage(null);
+    lastRetryActionRef.current = () => sendPracticePayload(bodyPayload);
     setShowWebSpeechFallback(false);
     setSettingsOpen(false);
     setHistoryOpen(false);
@@ -1615,44 +1747,66 @@ export default function App() {
     }
 
     try {
-      let fetchHeaders: Record<string, string> = buildRequestHeaders(
-        userKeysRef.current,
-        enginePrefsRef.current
-      );
-      let fetchBody: BodyInit;
-      let audioSizeKb: number | undefined;
-
-      if ('audioBlob' in bodyPayload) {
-        audioSizeKb = Number((bodyPayload.audioBlob.size / 1024).toFixed(1));
-        console.log(
-          `[TIMING] audio_upload_size: ${audioSizeKb.toFixed(1)} KB (${bodyPayload.audioBlob.type || 'audio/webm'})`
+      const requestPracticeOnce = async () => {
+        let fetchHeaders: Record<string, string> = buildRequestHeaders(
+          userKeysRef.current,
+          enginePrefsRef.current
         );
-        const formData = new FormData();
-        const ext = inferUploadExtension(bodyPayload.audioBlob.type || 'audio/webm');
-        formData.append('audio', bodyPayload.audioBlob, `recording.${ext}`);
-        formData.append('expression', cleanedExpr);
-        formData.append('speaker', bodyPayload.speaker);
-        fetchBody = formData;
-      } else {
-        fetchHeaders = { 'Content-Type': 'application/json', ...fetchHeaders };
-        fetchBody = JSON.stringify(bodyPayload);
+        let fetchBody: BodyInit;
+        let sizeKb: number | undefined;
+
+        if ('audioBlob' in bodyPayload) {
+          sizeKb = Number((bodyPayload.audioBlob.size / 1024).toFixed(1));
+          console.log(
+            `[TIMING] audio_upload_size: ${sizeKb.toFixed(1)} KB (${bodyPayload.audioBlob.type || 'audio/webm'})`
+          );
+          const formData = new FormData();
+          const ext = inferUploadExtension(bodyPayload.audioBlob.type || 'audio/webm');
+          formData.append('audio', bodyPayload.audioBlob, `recording.${ext}`);
+          formData.append('expression', cleanedExpr);
+          formData.append('speaker', bodyPayload.speaker);
+          fetchBody = formData;
+        } else {
+          fetchHeaders = { 'Content-Type': 'application/json', ...fetchHeaders };
+          fetchBody = JSON.stringify(bodyPayload);
+        }
+
+        const fetchStartMs = Date.now();
+        const response = await fetch('/api/practice-speaking', {
+          method: 'POST',
+          headers: fetchHeaders,
+          body: fetchBody,
+        });
+        const rawBody = await response.text();
+        const roundTripMs = Date.now() - fetchStartMs;
+        let payload: CoachScriptPayload = {};
+        try {
+          payload = rawBody ? (JSON.parse(rawBody) as CoachScriptPayload) : {};
+        } catch {
+          payload = {};
+        }
+        return { response, payload, roundTripMs, audioSizeKb: sizeKb };
+      };
+
+      let practiceAttempt = await requestPracticeOnce().catch(() => null);
+      if (
+        !practiceAttempt ||
+        practiceAttempt.response.status === 429 ||
+        practiceAttempt.response.status === 503
+      ) {
+        const isBusyCode =
+          practiceAttempt?.response.status === 429 ||
+          practiceAttempt?.response.status === 503;
+        if (isBusyCode) {
+          setBusyRetryMessage('Serveur occupé, nouvelle tentative en cours...');
+        }
+        await new Promise((r) => setTimeout(r, isBusyCode ? 1600 : 500));
+        if (prefetchSessionRef.current !== sessionId) return;
+        practiceAttempt = await requestPracticeOnce();
+        setBusyRetryMessage(null);
       }
 
-      const fetchStartMs = Date.now();
-      const response = await fetch('/api/practice-speaking', {
-        method: 'POST',
-        headers: fetchHeaders,
-        body: fetchBody,
-      });
-
-      const rawBody = await response.text();
-      const roundTripMs = Date.now() - fetchStartMs;
-      let payload: CoachScriptPayload = {};
-      try {
-        payload = rawBody ? (JSON.parse(rawBody) as CoachScriptPayload) : {};
-      } catch {
-        payload = {};
-      }
+      const { response, payload, roundTripMs, audioSizeKb } = practiceAttempt;
       if (!response.ok || typeof payload.script !== 'string') {
         if (response.status === 429 || payload.sttFallbackSuggested) {
           setShowWebSpeechFallback(Boolean(getSpeechRecognitionConstructor()));
@@ -1750,12 +1904,8 @@ export default function App() {
 
       let firstAudio: CachedSentenceAudio;
       let firstAudioMs = 0;
-      const firstAudioPromise = fetchSentenceAudio(sentenceTexts[0], resolvedSpeaker, activeSpeed);
-      if (sentenceTexts.length > 1) {
-        void fetchSentenceAudio(sentenceTexts[1], resolvedSpeaker, activeSpeed).catch(() => {});
-      }
       try {
-        firstAudio = await firstAudioPromise;
+        firstAudio = await fetchSentenceAudio(sentenceTexts[0], resolvedSpeaker, activeSpeed);
       } finally {
         console.timeEnd('[TIMING] (c) kokoro_first_audio');
         firstAudioMs = Date.now() - firstAudioStartMs;
@@ -1768,11 +1918,15 @@ export default function App() {
       }
 
       setPracticeTimings((prev) => ({ ...prev, firstAudioMs }));
-      setIsAudioLoading(false);
       setLoadedEngine(firstAudio.engine);
       attachSentenceAudio(0, sentenceTexts[0], firstAudio, resolvedSpeaker, activeSpeed);
 
-      if (sentenceTexts.length > 1) {
+      const allSentencesCached =
+        sentenceTexts.length <= 1 ||
+        sentencesRef.current.every((s) => Boolean(s.audioBase64));
+
+      setIsAudioLoading(false);
+      if (!allSentencesCached) {
         void prefetchRemainingSentences(
           sessionId,
           sentenceTexts,
@@ -1783,6 +1937,7 @@ export default function App() {
         );
       }
 
+      lastRetryActionRef.current = null;
       await playAudioSource(firstAudio.audioBase64, 'sequence', 0, true);
       if (practiceEndAtRef.current !== null) {
         const totalMs = Date.now() - practiceEndAtRef.current;
@@ -1792,9 +1947,11 @@ export default function App() {
       }
     } catch (err) {
       setIsAudioLoading(false);
+      setBusyRetryMessage(null);
       practiceEndAtRef.current = null;
       setError(err instanceof Error ? err.message : 'Erreur lors de la correction vocale.');
     } finally {
+      setBusyRetryMessage(null);
       setIsCorrecting(false);
     }
   };
@@ -3154,92 +3311,6 @@ export default function App() {
               </p>
             </div>
 
-            <div className="space-y-3 border-t border-slate-100 pt-4">
-              <div className="flex items-center justify-end">
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={enginePrefs.auto}
-                  onClick={() => updateEnginePrefs({ auto: !enginePrefs.auto })}
-                  className={`min-h-[40px] px-3 rounded-xl text-xs font-semibold border whitespace-nowrap shrink-0 transition-colors ${
-                    enginePrefs.auto
-                      ? 'bg-blue-600 border-blue-600 text-white'
-                      : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
-                  }`}
-                >
-                  {enginePrefs.auto ? 'Automatique activé' : 'Revenir en automatique'}
-                </button>
-              </div>
-
-              <div className={enginePrefs.auto ? 'opacity-50' : ''}>
-                <span className="block text-xs font-medium text-slate-700 mb-1.5">
-                  JELOVE-US
-                </span>
-                <div
-                  role="radiogroup"
-                  aria-label="JELOVE-US"
-                  className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-xl"
-                >
-                  {BRAIN_OPTIONS.map((opt) => {
-                    const selected = !enginePrefs.auto && enginePrefs.brain === opt.id;
-                    const missing = !userKeys[opt.key];
-                    return (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        role="radio"
-                        aria-checked={selected}
-                        onClick={() => updateEnginePrefs({ auto: false, brain: opt.id })}
-                        className={`min-h-[52px] px-1.5 rounded-lg text-xs font-medium transition-colors ${
-                          selected
-                            ? 'bg-white text-slate-900 shadow-xs'
-                            : 'text-slate-600 hover:text-slate-900'
-                        }`}
-                      >
-                        <span className="block font-semibold">{opt.name}</span>
-                        {missing && (
-                          <span className="block text-[10px] text-amber-600">
-                            clé manquante
-                          </span>
-                        )}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              <div className={enginePrefs.auto ? 'opacity-50' : ''}>
-                <span className="block text-xs font-medium text-slate-700 mb-1.5">
-                  FED
-                </span>
-                <div
-                  role="radiogroup"
-                  aria-label="FED"
-                  className="grid grid-cols-3 gap-1 p-1 bg-slate-100 rounded-xl"
-                >
-                  {VOICE_OPTIONS.map((opt) => {
-                    const selected = !enginePrefs.auto && enginePrefs.voice === opt.id;
-                    return (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        role="radio"
-                        aria-checked={selected}
-                        onClick={() => updateEnginePrefs({ auto: false, voice: opt.id })}
-                        className={`min-h-[44px] px-1.5 rounded-lg text-xs font-medium transition-colors ${
-                          selected
-                            ? 'bg-white text-slate-900 shadow-xs'
-                            : 'text-slate-600 hover:text-slate-900'
-                        }`}
-                      >
-                        <span className="block font-semibold">{opt.name}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            </div>
-
             <div className="space-y-2 border-t border-slate-100 pt-4">
               <div className="flex items-center justify-between gap-2">
                 <label
@@ -3316,6 +3387,116 @@ export default function App() {
               </div>
             </div>
 
+            <div className="border-t border-slate-100 pt-4 space-y-2">
+              <div className="rounded-xl border border-slate-200 bg-slate-50 overflow-hidden">
+                <button
+                  type="button"
+                  aria-expanded={openEngineInfo === 'brain'}
+                  onClick={() =>
+                    setOpenEngineInfo((prev) => (prev === 'brain' ? null : 'brain'))
+                  }
+                  className="w-full min-h-[48px] px-3.5 py-2.5 flex items-center justify-between gap-2 text-left hover:bg-slate-100/70 transition-colors"
+                >
+                  <div className="min-w-0">
+                    <p className="text-xs font-semibold text-slate-900">JELOVE-US</p>
+                    <p className="text-[11px] text-slate-500">
+                      Cerveau (explications et corrections)
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <span className="text-[11px] font-medium text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-md px-2 py-0.5">
+                      {BRAIN_ENGINE_OPTIONS.find((o) => o.value === enginePrefs.brain)?.label ??
+                        'Automatique'}
+                    </span>
+                    <ChevronDown
+                      className={`w-4 h-4 text-slate-400 transition-transform ${
+                        openEngineInfo === 'brain' ? 'rotate-180 text-slate-700' : ''
+                      }`}
+                    />
+                  </div>
+                </button>
+                {openEngineInfo === 'brain' && (
+                  <div className="px-3.5 pb-3.5 pt-2.5 border-t border-slate-200/80 bg-white space-y-2">
+                    <div className="grid grid-cols-1 gap-1.5" role="radiogroup" aria-label="JELOVE-US Cerveau">
+                      {BRAIN_ENGINE_OPTIONS.map((opt) => {
+                        const selected = enginePrefs.brain === opt.value;
+                        return (
+                          <button
+                            key={opt.value}
+                            type="button"
+                            role="radio"
+                            aria-checked={selected}
+                            onClick={() => updateBrainEngine(opt.value)}
+                            className={`w-full min-h-[38px] px-3 py-1.5 rounded-lg border text-xs font-medium flex items-center justify-between transition-colors ${
+                              selected
+                                ? 'border-blue-600 bg-blue-50 text-blue-800 font-semibold'
+                                : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100'
+                            }`}
+                          >
+                            <span>{opt.label}</span>
+                            {selected && <Check className="w-3.5 h-3.5 text-blue-700 shrink-0" />}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <div className="rounded-xl border border-slate-200 bg-slate-50 overflow-hidden">
+                <button
+                  type="button"
+                  aria-expanded={openEngineInfo === 'voice'}
+                  onClick={() =>
+                    setOpenEngineInfo((prev) => (prev === 'voice' ? null : 'voice'))
+                  }
+                  className="w-full min-h-[48px] px-3.5 py-2.5 flex items-center justify-between gap-2 text-left hover:bg-slate-100/70 transition-colors"
+                >
+                  <div className="min-w-0">
+                    <p className="text-xs font-semibold text-slate-900">FED</p>
+                    <p className="text-[11px] text-slate-500">Voix (lecture audio)</p>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <span className="text-[11px] font-medium text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-md px-2 py-0.5">
+                      {VOICE_ENGINE_OPTIONS.find((o) => o.value === enginePrefs.voice)?.label ??
+                        'Automatique'}
+                    </span>
+                    <ChevronDown
+                      className={`w-4 h-4 text-slate-400 transition-transform ${
+                        openEngineInfo === 'voice' ? 'rotate-180 text-slate-700' : ''
+                      }`}
+                    />
+                  </div>
+                </button>
+                {openEngineInfo === 'voice' && (
+                  <div className="px-3.5 pb-3.5 pt-2.5 border-t border-slate-200/80 bg-white space-y-2">
+                    <div className="grid grid-cols-1 gap-1.5" role="radiogroup" aria-label="FED Voix">
+                      {VOICE_ENGINE_OPTIONS.map((opt) => {
+                        const selected = enginePrefs.voice === opt.value;
+                        return (
+                          <button
+                            key={opt.value}
+                            type="button"
+                            role="radio"
+                            aria-checked={selected}
+                            onClick={() => updateVoiceEngine(opt.value)}
+                            className={`w-full min-h-[38px] px-3 py-1.5 rounded-lg border text-xs font-medium flex items-center justify-between transition-colors ${
+                              selected
+                                ? 'border-blue-600 bg-blue-50 text-blue-800 font-semibold'
+                                : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100'
+                            }`}
+                          >
+                            <span>{opt.label}</span>
+                            {selected && <Check className="w-3.5 h-3.5 text-blue-700 shrink-0" />}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+
                   </div>
                 )}
               </section>
@@ -3338,11 +3519,25 @@ export default function App() {
               id="expression-input"
               rows={2}
               maxLength={240}
+              disabled={isBrainWarming}
               value={expression}
               onChange={(e) => setExpression(e.target.value)}
-              placeholder="Ex : break the ice, I'm swamped, grateful..."
-              className="w-full rounded-xl border border-slate-200 bg-slate-50 px-4 py-2.5 text-base text-slate-900 placeholder:text-slate-400 focus:bg-white focus:border-blue-600 focus:outline-none transition-colors resize-none"
+              placeholder={
+                isBrainWarming
+                  ? 'Vérification rapide des modèles en cours...'
+                  : "Ex : break the ice, I'm swamped, grateful..."
+              }
+              className="w-full rounded-xl border border-slate-200 bg-slate-50 px-4 py-2.5 text-base text-slate-900 placeholder:text-slate-400 focus:bg-white focus:border-blue-600 focus:outline-none transition-colors resize-none disabled:opacity-60 disabled:bg-slate-100 disabled:cursor-not-allowed"
             />
+            {isBrainWarming && (
+              <div
+                role="status"
+                className="flex items-center gap-2 text-xs text-slate-600 pt-0.5"
+              >
+                <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0 text-blue-600" />
+                <span>Vérification rapide des modèles disponibles...</span>
+              </div>
+            )}
           </div>
 
           <div className="space-y-2">
@@ -3350,6 +3545,7 @@ export default function App() {
               type="button"
               onClick={() => void handleToggleRecording()}
               disabled={
+                isBrainWarming ||
                 isLoading ||
                 isCorrecting ||
                 loadingSentenceIndex !== null ||
@@ -3389,6 +3585,7 @@ export default function App() {
                 type="button"
                 onClick={() => void handleListenSubmit()}
                 disabled={
+                  isBrainWarming ||
                   isLoading ||
                   isCorrecting ||
                   isRecording ||
@@ -3413,22 +3610,48 @@ export default function App() {
             </div>
           </div>
 
+          {busyRetryMessage && !error && (
+            <div
+              role="status"
+              className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-xl px-3.5 py-2.5 flex items-center gap-2"
+            >
+              <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0 text-amber-600" />
+              <span>{busyRetryMessage}</span>
+            </div>
+          )}
+
           {error && (
             <div
               role="alert"
               className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-xl px-3.5 py-2.5 space-y-2"
             >
               <p>{error}</p>
-              {showWebSpeechFallback && (
-                <button
-                  type="button"
-                  onClick={startWebSpeechPractice}
-                  className="min-h-[36px] px-3 py-1.5 rounded-lg bg-white border border-red-200 text-red-800 hover:bg-red-100 text-xs font-semibold flex items-center gap-1.5"
-                >
-                  <Mic className="w-3.5 h-3.5 shrink-0" />
-                  <span>Réessayer avec le micro navigateur (en-US)</span>
-                </button>
-              )}
+              <div className="flex flex-wrap items-center gap-2">
+                {lastRetryActionRef.current && (
+                  <button
+                    type="button"
+                    disabled={isLoading || isCorrecting}
+                    onClick={() => {
+                      const retry = lastRetryActionRef.current;
+                      if (retry) void retry();
+                    }}
+                    className="min-h-[36px] px-3 py-1.5 rounded-lg bg-white border border-red-200 text-red-800 hover:bg-red-100 text-xs font-semibold flex items-center gap-1.5 disabled:opacity-50"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5 shrink-0" />
+                    <span>Réessayer</span>
+                  </button>
+                )}
+                {showWebSpeechFallback && (
+                  <button
+                    type="button"
+                    onClick={startWebSpeechPractice}
+                    className="min-h-[36px] px-3 py-1.5 rounded-lg bg-white border border-red-200 text-red-800 hover:bg-red-100 text-xs font-semibold flex items-center gap-1.5"
+                  >
+                    <Mic className="w-3.5 h-3.5 shrink-0" />
+                    <span>Réessayer avec le micro navigateur (en-US)</span>
+                  </button>
+                )}
+              </div>
             </div>
           )}
         </section>
@@ -3627,7 +3850,7 @@ export default function App() {
                     `(a3) Fallback: ${typeof practiceTimings.fallbackMs === 'number' ? `${practiceTimings.fallbackMs} ms` : '—'}`,
                     `STT engine used: ${practiceTimings.sttEngineUsed === 'groq' ? 'KALHALHA' : practiceTimings.sttEngineUsed === 'gemini' ? 'ROOD' : practiceTimings.sttEngineUsed || '—'}${practiceTimings.sttFallbackReason ? ` (${practiceTimings.sttFallbackReason})` : ''}`,
                     `(b) KALHALHA correction: ${typeof practiceTimings.correctionMs === 'number' ? `${practiceTimings.correctionMs} ms` : '—'}`,
-                    `(c) WENDEL first audio: ${typeof practiceTimings.firstAudioMs === 'number' ? `${practiceTimings.firstAudioMs} ms` : '—'}`,
+                    `(c) Voice first audio: ${typeof practiceTimings.firstAudioMs === 'number' ? `${practiceTimings.firstAudioMs} ms` : '—'}`,
                     `(d) Total until first audio plays: ${typeof practiceTimings.totalMs === 'number' ? `${practiceTimings.totalMs} ms` : '—'}`,
                   ].join('\n');
                   const finishCopy = () => {
@@ -3713,7 +3936,7 @@ export default function App() {
                   : '...'}
               </p>
               <p>
-                (c) WENDEL first audio:{' '}
+                (c) Voice first audio:{' '}
                 {typeof practiceTimings.firstAudioMs === 'number'
                   ? `${practiceTimings.firstAudioMs} ms`
                   : '...'}
