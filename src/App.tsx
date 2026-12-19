@@ -35,8 +35,10 @@ import {
   ensureUserAccessProfile,
   isAdminUser,
   loadCloudPracticeHistory,
+  loadDeepgramApiKey,
   loadUserApiKeys,
   recordCloudPractice,
+  saveDeepgramApiKey,
   saveUserApiKeys,
   signInWithGoogle,
   signOutUser,
@@ -65,7 +67,7 @@ type CoachSpeakerId =
   | 'F5'
   | 'aura-2-apollo-en'
   | 'aura-2-thalia-en';
-type VoiceEngine = 'edge-neural' | 'kokoro';
+type VoiceEngine = 'deepgram' | 'edge-neural' | 'kokoro';
 type BrainEngineChoice = 'auto' | 'gemini' | 'groq';
 type VoiceEngineChoice = 'auto' | 'edge-neural' | 'kokoro';
 
@@ -75,10 +77,76 @@ interface EnginePrefs {
 }
 
 const ENGINE_PREFS_STORAGE_KEY = 'expression_coach_engine_prefs';
+const DEEPGRAM_ENABLED_STORAGE_PREFIX = 'expression_coach_deepgram_enabled_';
+const DEEPGRAM_VOICE_STORAGE_PREFIX = 'expression_coach_deepgram_voice_';
+const DEFAULT_DEEPGRAM_VOICE_ID = 'aura-2-thalia-en';
 
-function readSavedEnginePrefs(): EnginePrefs {
+const DEEPGRAM_VOICE_OPTIONS: ReadonlyArray<{
+  id: string;
+  name: string;
+  tag: 'Male' | 'Female';
+  description: string;
+}> = [
+  { id: 'aura-2-apollo-en', name: 'Apollo', tag: 'Male', description: 'Confident, Casual & Friendly' },
+  { id: 'aura-2-orion-en', name: 'Orion', tag: 'Male', description: 'Approachable, Calm & Steady' },
+  { id: 'aura-2-arcas-en', name: 'Arcas', tag: 'Male', description: 'Natural, Smooth & Clear' },
+  { id: 'aura-2-aries-en', name: 'Aries', tag: 'Male', description: 'Warm, Energetic & Caring' },
+  { id: 'aura-2-orpheus-en', name: 'Orpheus', tag: 'Male', description: 'Professional & Articulate' },
+  { id: 'aura-2-mars-en', name: 'Mars', tag: 'Male', description: 'Smooth & Deep Baritone' },
+  { id: 'aura-2-thalia-en', name: 'Thalia', tag: 'Female', description: 'Clear, Confident & Energetic' },
+  { id: 'aura-2-andromeda-en', name: 'Andromeda', tag: 'Female', description: 'Casual, Warm & Expressive' },
+  { id: 'aura-2-helena-en', name: 'Helena', tag: 'Female', description: 'Caring, Natural & Balanced' },
+  { id: 'aura-2-asteria-en', name: 'Asteria', tag: 'Female', description: 'Warm, Clear & Helpful' },
+  { id: 'aura-2-harmonia-en', name: 'Harmonia', tag: 'Female', description: 'Empathetic, Calm & Gentle' },
+  { id: 'aura-2-vesta-en', name: 'Vesta', tag: 'Female', description: 'Natural, Crisp & Expressive' },
+];
+
+function readSavedDeepgramEnabled(uid: string): boolean {
   try {
-    const raw = window.localStorage.getItem(ENGINE_PREFS_STORAGE_KEY);
+    return window.localStorage.getItem(`${DEEPGRAM_ENABLED_STORAGE_PREFIX}${uid}`) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+function saveDeepgramEnabledPref(uid: string, enabled: boolean): void {
+  try {
+    window.localStorage.setItem(
+      `${DEEPGRAM_ENABLED_STORAGE_PREFIX}${uid}`,
+      enabled ? 'true' : 'false'
+    );
+  } catch {
+    // Ignore storage write errors
+  }
+}
+
+function readSavedDeepgramVoice(uid: string): string {
+  try {
+    const saved = window.localStorage.getItem(`${DEEPGRAM_VOICE_STORAGE_PREFIX}${uid}`);
+    if (saved && DEEPGRAM_VOICE_OPTIONS.some((opt) => opt.id === saved)) {
+      return saved;
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+  return DEFAULT_DEEPGRAM_VOICE_ID;
+}
+
+function saveDeepgramVoicePref(uid: string, voiceId: string): void {
+  try {
+    window.localStorage.setItem(`${DEEPGRAM_VOICE_STORAGE_PREFIX}${uid}`, voiceId);
+  } catch {
+    // Ignore storage write errors
+  }
+}
+
+function getEnginePrefsStorageKey(uid?: string | null): string {
+  return uid ? `${ENGINE_PREFS_STORAGE_KEY}_${uid}` : ENGINE_PREFS_STORAGE_KEY;
+}
+
+function readSavedEnginePrefs(uid?: string | null): EnginePrefs {
+  try {
+    const raw = window.localStorage.getItem(getEnginePrefsStorageKey(uid));
     if (!raw) return { brain: 'auto', voice: 'auto' };
     const parsed = JSON.parse(raw) as Partial<EnginePrefs>;
     const brain: BrainEngineChoice =
@@ -98,8 +166,8 @@ const BRAIN_ENGINE_OPTIONS: ReadonlyArray<{
   label: string;
 }> = [
   { value: 'auto', label: 'Automatique' },
-  { value: 'gemini', label: 'Gemini (ROOD)' },
-  { value: 'groq', label: 'Groq (KALHALHA)' },
+  { value: 'gemini', label: 'Cerveau A' },
+  { value: 'groq', label: 'Cerveau B' },
 ];
 
 const VOICE_ENGINE_OPTIONS: ReadonlyArray<{
@@ -107,8 +175,8 @@ const VOICE_ENGINE_OPTIONS: ReadonlyArray<{
   label: string;
 }> = [
   { value: 'auto', label: 'Automatique' },
-  { value: 'kokoro', label: 'Kokoro (MYSTRALSON)' },
-  { value: 'edge-neural', label: 'Edge (SHANA)' },
+  { value: 'kokoro', label: 'Voix HD' },
+  { value: 'edge-neural', label: 'Voix Standard' },
 ];
 
 const MIN_PLAYBACK_RATE = 0.5;
@@ -127,9 +195,13 @@ function formatPlaybackRate(rate: number): string {
   return Number.isInteger(clean) ? `${clean}x` : `${Number(clean.toFixed(2))}x`;
 }
 
-function readSavedPlaybackRate(): number {
+function getPlaybackRateStorageKey(uid?: string | null): string {
+  return uid ? `${PLAYBACK_RATE_STORAGE_KEY}_${uid}` : PLAYBACK_RATE_STORAGE_KEY;
+}
+
+function readSavedPlaybackRate(uid?: string | null): number {
   try {
-    const raw = window.localStorage.getItem(PLAYBACK_RATE_STORAGE_KEY);
+    const raw = window.localStorage.getItem(getPlaybackRateStorageKey(uid));
     if (!raw) return 1;
     return clampPlaybackRate(Number(raw));
   } catch {
@@ -143,6 +215,7 @@ interface CoachSentence {
   mimeType?: string;
   cachedSpeaker?: CoachSpeakerId;
   cachedSpeed?: number;
+  cachedEngine?: VoiceEngine;
 }
 
 interface CoachPayload {
@@ -198,6 +271,43 @@ function buildSentenceCacheKey(
   return `${targetSpeaker}::${speed.toFixed(2)}::${text}`;
 }
 
+function buildFixedSpeedSentenceCacheKey(
+  targetSpeaker: CoachSpeakerId,
+  text: string
+): string {
+  return `${targetSpeaker}::fixed::${text}`;
+}
+
+function isFixedSpeedEngine(engine?: VoiceEngine): boolean {
+  return engine === 'edge-neural' || engine === 'deepgram';
+}
+
+function findCachedSentenceAudio(
+  cache: Map<string, CachedSentenceAudio>,
+  targetSpeaker: CoachSpeakerId,
+  text: string,
+  speed: number
+): CachedSentenceAudio | undefined {
+  return (
+    cache.get(buildSentenceCacheKey(targetSpeaker, text, speed)) ||
+    cache.get(buildFixedSpeedSentenceCacheKey(targetSpeaker, text))
+  );
+}
+
+function getMatchingSentenceAudioSrc(
+  sentence: CoachSentence | undefined,
+  targetSpeaker: CoachSpeakerId,
+  speed: number
+): string | undefined {
+  if (!sentence?.audioBase64 || sentence.cachedSpeaker !== targetSpeaker) {
+    return undefined;
+  }
+  if (sentence.cachedSpeed === speed || isFixedSpeedEngine(sentence.cachedEngine)) {
+    return sentence.audioBase64;
+  }
+  return undefined;
+}
+
 interface BrowserSpeechRecognitionResultItem {
   transcript?: string;
 }
@@ -235,8 +345,9 @@ function getSpeechRecognitionConstructor(): SpeechRecognitionCtor | null {
 }
 
 function formatVoiceEngineLabel(engine: VoiceEngine): string {
-  if (engine === 'kokoro') return 'MYSTRALSON';
-  return 'SHANA';
+  if (engine === 'deepgram') return 'PRO';
+  if (engine === 'kokoro') return 'VOIX HD';
+  return 'VOIX STD';
 }
 
 const DEFAULT_SPEAKER: CoachSpeakerId = 'M1';
@@ -259,7 +370,7 @@ const SPEAKER_OPTIONS: Array<{
   },
   {
     id: 'M2',
-    name: 'VESTA',
+    name: 'JACKY',
     tag: 'Male',
     description: 'Deep, Calm & Steady',
   },
@@ -271,55 +382,55 @@ const SPEAKER_OPTIONS: Array<{
   },
   {
     id: 'M4',
-    name: 'LOMA',
+    name: 'YOUDLER',
     tag: 'Male',
     description: 'Smooth & Friendly',
   },
   {
     id: 'M5',
-    name: 'WINI',
+    name: 'VOIX 5',
     tag: 'Male',
     description: 'Rich & Expressive',
   },
   {
     id: 'aura-2-apollo-en',
-    name: 'GUENSO',
+    name: 'VOIX 6',
     tag: 'Male',
     description: 'Warm, Casual & Friendly',
   },
   {
     id: 'F1',
-    name: 'ROSE',
+    name: 'VOIX 7',
     tag: 'Female',
     description: 'Warm, Clear & Natural',
   },
   {
     id: 'F2',
-    name: 'NAHO',
+    name: 'VOIX 8',
     tag: 'Female',
     description: 'Soft & Gentle',
   },
   {
     id: 'F3',
-    name: 'ESTHER',
+    name: 'VOIX 9',
     tag: 'Female',
     description: 'Bright & Expressive',
   },
   {
     id: 'F4',
-    name: 'MONIA',
+    name: 'VOIX 10',
     tag: 'Female',
     description: 'Calm & Articulate',
   },
   {
     id: 'F5',
-    name: 'SEMA',
+    name: 'VOIX 11',
     tag: 'Female',
     description: 'Crisp & Confident',
   },
   {
     id: 'aura-2-thalia-en',
-    name: 'MET.M',
+    name: 'VOIX 12',
     tag: 'Female',
     description: 'Clear, Confident & Energetic',
   },
@@ -337,11 +448,16 @@ const LEGACY_SPEAKER_MAP: Record<string, CoachSpeakerId> = {
   Serena: 'F2',
 };
 
-function readSavedSpeaker(): CoachSpeakerId {
+function getSpeakerStorageKey(uid?: string | null): string {
+  return uid ? `${SPEAKER_STORAGE_KEY}_${uid}` : SPEAKER_STORAGE_KEY;
+}
+
+function readSavedSpeaker(uid?: string | null): CoachSpeakerId {
   try {
-    const saved =
-      window.localStorage.getItem(SPEAKER_STORAGE_KEY) ||
-      window.localStorage.getItem(LEGACY_SPEAKER_STORAGE_KEY);
+    const saved = uid
+      ? window.localStorage.getItem(getSpeakerStorageKey(uid))
+      : window.localStorage.getItem(SPEAKER_STORAGE_KEY) ||
+        window.localStorage.getItem(LEGACY_SPEAKER_STORAGE_KEY);
     if (saved && SPEAKER_OPTIONS.some((opt) => opt.id === saved)) {
       return saved as CoachSpeakerId;
     }
@@ -563,31 +679,45 @@ const API_KEY_FIELDS: {
 }[] = [
   {
     id: 'gemini',
-    label: 'ROOD',
-    hint: 'Cerveau principal et transcription.',
+    label: 'Cerveau A',
+    hint: 'Analyse principale et transcription.',
     url: 'https://aistudio.google.com/apikey',
-    urlLabel: 'aistudio.google.com/apikey',
+    urlLabel: 'Obtenir une clé A',
     required: true,
   },
   {
     id: 'groq',
-    label: 'KALHALHA',
-    hint: 'Cerveau de secours rapide et transcription.',
+    label: 'Cerveau B',
+    hint: 'Analyse rapide et transcription.',
     url: 'https://console.groq.com/keys',
-    urlLabel: 'console.groq.com/keys',
+    urlLabel: 'Obtenir une clé B',
     required: false,
   },
 ];
 
 function buildRequestHeaders(
   keys: UserApiKeys,
-  prefs: EnginePrefs = { brain: 'auto', voice: 'auto' }
+  prefs: EnginePrefs = { brain: 'auto', voice: 'auto' },
+  deepgram?: { enabled: boolean; key: string; voice?: string },
+  userScope?: string | null
 ): Record<string, string> {
-  return {
+  const headers: Record<string, string> = {
     ...buildKeyHeaders(keys),
     'x-brain-engine': prefs.brain,
     'x-voice-engine': prefs.voice,
   };
+  if (userScope && /^[A-Za-z0-9_-]{4,128}$/.test(userScope)) {
+    headers['x-user-scope'] = userScope;
+  }
+  const trimmedDgKey = deepgram?.key.trim() || '';
+  if (deepgram?.enabled && trimmedDgKey) {
+    headers['x-deepgram-enabled'] = 'true';
+    headers['x-user-deepgram-key'] = trimmedDgKey;
+    if (deepgram.voice) {
+      headers['x-deepgram-voice'] = deepgram.voice;
+    }
+  }
+  return headers;
 }
 
 function buildKeyHeaders(keys: UserApiKeys): Record<string, string> {
@@ -602,8 +732,24 @@ export default function App() {
   const [speaker, setSpeaker] = useState<CoachSpeakerId>(() => readSavedSpeaker());
   const [showTranscript, setShowTranscript] = useState(false);
   const [appLinkCopied, setAppLinkCopied] = useState(false);
+  const [shareLinkOpen, setShareLinkOpen] = useState(false);
+  const [publishAppUrl, setPublishAppUrl] = useState(() => {
+    const defaultPublished = 'https://expression-coach.ai.studio';
+    try {
+      const parsed = new URL(window.location.origin);
+      const isPreviewHost =
+        parsed.hostname.startsWith('ais-dev-') ||
+        parsed.hostname.startsWith('ais-pre-') ||
+        parsed.hostname === 'localhost' ||
+        parsed.hostname === '127.0.0.1';
+      return isPreviewHost ? defaultPublished : parsed.origin;
+    } catch {
+      return defaultPublished;
+    }
+  });
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [settingsTab, setSettingsTab] = useState<'voice' | 'keys'>('voice');
+  const [headerControlsVisible, setHeaderControlsVisible] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<'voice' | 'keys' | 'deepgram'>('voice');
   const [openEngineInfo, setOpenEngineInfo] = useState<'brain' | 'voice' | null>(null);
   const [enginePrefs, setEnginePrefs] = useState<EnginePrefs>(() => readSavedEnginePrefs());
   const enginePrefsRef = useRef<EnginePrefs>(enginePrefs);
@@ -644,6 +790,7 @@ export default function App() {
   const [confirmDeleteItemId, setConfirmDeleteItemId] = useState<string | null>(null);
   const [authReady, setAuthReady] = useState(false);
   const [authUser, setAuthUser] = useState<User | null>(null);
+  const authUserRef = useRef<User | null>(null);
   const [authBusy, setAuthBusy] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [accessStatus, setAccessStatus] = useState<AccessStatus | null>(null);
@@ -662,6 +809,21 @@ export default function App() {
   >({});
   const [keysSaving, setKeysSaving] = useState(false);
   const [keysMessage, setKeysMessage] = useState<string | null>(null);
+  const [deepgramEnabled, setDeepgramEnabled] = useState(false);
+  const deepgramEnabledRef = useRef(false);
+  const [deepgramVoice, setDeepgramVoice] = useState(DEFAULT_DEEPGRAM_VOICE_ID);
+  const deepgramVoiceRef = useRef(DEFAULT_DEEPGRAM_VOICE_ID);
+  const [deepgramKey, setDeepgramKey] = useState('');
+  const deepgramKeyRef = useRef('');
+  const [deepgramDraft, setDeepgramDraft] = useState('');
+  const [deepgramLoaded, setDeepgramLoaded] = useState(false);
+  const [deepgramSaving, setDeepgramSaving] = useState(false);
+  const [deepgramMessage, setDeepgramMessage] = useState<string | null>(null);
+  const [deepgramTest, setDeepgramTest] = useState<{
+    busy: boolean;
+    ok?: boolean;
+    message?: string;
+  } | null>(null);
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const audioSlot0Ref = useRef<HTMLAudioElement | null>(null);
@@ -698,6 +860,7 @@ export default function App() {
   const prefetchSessionRef = useRef<number>(0);
   const sequenceAdvanceTokenRef = useRef<number>(0);
   const interSentenceTimerRef = useRef<number | null>(null);
+  const audioLoadingTimerRef = useRef<number | null>(null);
   const practiceEndAtRef = useRef<number | null>(null);
   const activeLessonContextRef = useRef<{
     speaker: CoachSpeakerId;
@@ -722,29 +885,32 @@ export default function App() {
     if (audioRef.current) {
       audioRef.current.playbackRate = playbackRate;
     }
+    if (!authUser) return;
     try {
-      window.localStorage.setItem(PLAYBACK_RATE_STORAGE_KEY, String(playbackRate));
+      window.localStorage.setItem(getPlaybackRateStorageKey(authUser.uid), String(playbackRate));
     } catch {
       // Ignore storage write errors
     }
-  }, [playbackRate]);
+  }, [playbackRate, authUser]);
 
   useEffect(() => {
+    if (!authUser) return;
     try {
-      window.localStorage.setItem(SPEAKER_STORAGE_KEY, speaker);
+      window.localStorage.setItem(getSpeakerStorageKey(authUser.uid), speaker);
     } catch {
       // Ignore storage write errors
     }
-  }, [speaker]);
+  }, [speaker, authUser]);
 
   useEffect(() => {
     enginePrefsRef.current = enginePrefs;
+    if (!authUser) return;
     try {
-      window.localStorage.setItem(ENGINE_PREFS_STORAGE_KEY, JSON.stringify(enginePrefs));
+      window.localStorage.setItem(getEnginePrefsStorageKey(authUser.uid), JSON.stringify(enginePrefs));
     } catch {
       // Ignore storage write errors
     }
-  }, [enginePrefs]);
+  }, [enginePrefs, authUser]);
 
   const updateBrainEngine = (brain: BrainEngineChoice) => {
     setEnginePrefs((prev) => {
@@ -777,7 +943,7 @@ export default function App() {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        ...buildRequestHeaders(userKeysRef.current, enginePrefsRef.current),
+        ...buildRequestHeaders(userKeysRef.current, enginePrefsRef.current, undefined, authUserRef.current?.uid),
       },
       body: JSON.stringify({
         text: 'Hi.',
@@ -804,24 +970,78 @@ export default function App() {
         unsubscribeAccess = null;
       }
 
+      const previousUid = authUserRef.current?.uid ?? null;
+      authUserRef.current = user;
       setAuthUser(user);
       setAuthReady(true);
       setAuthError(null);
 
-      if (!user) {
-        setAccessStatus(null);
-        setAccessLoading(false);
-        setAdminOpen(false);
-        setAccessRequests([]);
-        setHistoryItems([]);
+      if (!user || (previousUid && previousUid !== user.uid)) {
+        // Clear all in-memory user caches and active audio when signing out or switching accounts
+        prefetchSessionRef.current += 1;
+        sequenceAdvanceTokenRef.current += 1;
+        if (interSentenceTimerRef.current !== null) {
+          window.clearTimeout(interSentenceTimerRef.current);
+          interSentenceTimerRef.current = null;
+        }
+        if (audioLoadingTimerRef.current !== null) {
+          window.clearTimeout(audioLoadingTimerRef.current);
+          audioLoadingTimerRef.current = null;
+        }
+        [audioSlot0Ref.current, audioSlot1Ref.current, audioRef.current].forEach((el) => {
+          if (!el) return;
+          el.pause();
+          el.removeAttribute('src');
+          el.load();
+        });
+        lessonCacheRef.current.clear();
+        sentenceCacheRef.current.clear();
+        inFlightSentenceRef.current.clear();
+        blobUrlCacheRef.current.forEach((objectUrl) => {
+          try {
+            URL.revokeObjectURL(objectUrl);
+          } catch {
+            // Ignore revoke errors
+          }
+        });
+        blobUrlCacheRef.current.clear();
+        warmedBrainKeysRef.current = '';
+        setIsPlaying(false);
+        setActiveIndex(null);
         setLoadedExpression(null);
         setSentences([]);
         sentencesRef.current = [];
         setFullAudioBase64(null);
         setLoadedStudentTranscript(null);
+        setPracticeTimings(null);
+        setError(null);
+      }
+
+      if (!user) {
+        setAccessStatus(null);
+        setAccessLoading(false);
+        setAdminOpen(false);
+        setHistoryOpen(false);
+        setSettingsOpen(false);
+        setHeaderControlsVisible(false);
+        setAccessRequests([]);
+        setHistoryItems([]);
+        setSpeaker(DEFAULT_SPEAKER);
+        setPlaybackRate(1);
+        playbackRateRef.current = 1;
+        setEnginePrefs({ brain: 'auto', voice: 'auto' });
+        enginePrefsRef.current = { brain: 'auto', voice: 'auto' };
         return;
       }
 
+      const savedSpeaker = readSavedSpeaker(user.uid);
+      const savedRate = readSavedPlaybackRate(user.uid);
+      const savedPrefs = readSavedEnginePrefs(user.uid);
+      setSpeaker(savedSpeaker);
+      setPlaybackRate(savedRate);
+      playbackRateRef.current = savedRate;
+      setEnginePrefs(savedPrefs);
+      enginePrefsRef.current = savedPrefs;
       setHistoryItems(readLocalHistory(user.uid));
 
       if (!user.emailVerified) {
@@ -903,16 +1123,38 @@ export default function App() {
       setUserKeys({});
       setKeyDrafts({});
       setKeysLoaded(false);
+      deepgramEnabledRef.current = false;
+      deepgramVoiceRef.current = DEFAULT_DEEPGRAM_VOICE_ID;
+      deepgramKeyRef.current = '';
+      setDeepgramEnabled(false);
+      setDeepgramVoice(DEFAULT_DEEPGRAM_VOICE_ID);
+      setDeepgramKey('');
+      setDeepgramDraft('');
+      setDeepgramLoaded(false);
+      setDeepgramTest(null);
+      setDeepgramMessage(null);
       return;
     }
     let active = true;
     void (async () => {
       try {
-        const loaded = await loadUserApiKeys(authUser.uid);
+        const [loaded, savedDgKey] = await Promise.all([
+          loadUserApiKeys(authUser.uid),
+          loadDeepgramApiKey(authUser.uid).catch(() => ''),
+        ]);
         if (!active) return;
         userKeysRef.current = loaded;
         setUserKeys(loaded);
         setKeyDrafts(loaded);
+        const savedDgEnabled = Boolean(savedDgKey) && readSavedDeepgramEnabled(authUser.uid);
+        const savedDgVoice = readSavedDeepgramVoice(authUser.uid);
+        deepgramKeyRef.current = savedDgKey;
+        deepgramEnabledRef.current = savedDgEnabled;
+        deepgramVoiceRef.current = savedDgVoice;
+        setDeepgramKey(savedDgKey);
+        setDeepgramDraft(savedDgKey);
+        setDeepgramEnabled(savedDgEnabled);
+        setDeepgramVoice(savedDgVoice);
         if (!loaded.gemini && !loaded.groq) {
           setSettingsTab('keys');
           setSettingsOpen(true);
@@ -921,7 +1163,10 @@ export default function App() {
         if (!active) return;
         setKeysMessage('Impossible de charger vos clés pour le moment.');
       } finally {
-        if (active) setKeysLoaded(true);
+        if (active) {
+          setKeysLoaded(true);
+          setDeepgramLoaded(true);
+        }
       }
     })();
     return () => {
@@ -930,13 +1175,37 @@ export default function App() {
   }, [authUser, isAccessApproved]);
 
   useEffect(() => {
-    const groqTail = userKeys.groq ? userKeys.groq.slice(-6) : '';
-    const geminiTail = userKeys.gemini ? userKeys.gemini.slice(-6) : '';
-    if (!groqTail && !geminiTail) {
+    if (!adminOpen || !isAdmin) return;
+    let active = true;
+    void fetch('/api/app-url', { cache: 'no-store' })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { publishUrl?: string } | null) => {
+        if (!active || !data?.publishUrl) return;
+        setPublishAppUrl(data.publishUrl);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [adminOpen, isAdmin]);
+
+  useEffect(() => {
+    if (!headerControlsVisible || adminOpen || historyOpen || settingsOpen) return;
+    const timer = window.setTimeout(() => {
+      setHeaderControlsVisible(false);
+    }, 6000);
+    return () => window.clearTimeout(timer);
+  }, [headerControlsVisible, adminOpen, historyOpen, settingsOpen]);
+
+  useEffect(() => {
+    const uid = authUser?.uid;
+    const groqKey = userKeys.groq || '';
+    const geminiKey = userKeys.gemini || '';
+    if (!uid || (!groqKey && !geminiKey)) {
       setIsBrainWarming(false);
       return;
     }
-    const fingerprint = `${groqTail}::${geminiTail}`;
+    const fingerprint = `${uid}::${groqKey}::${geminiKey}`;
     if (warmedBrainKeysRef.current === fingerprint) return;
     warmedBrainKeysRef.current = fingerprint;
 
@@ -946,7 +1215,7 @@ export default function App() {
     setIsBrainWarming(true);
     void fetch('/api/brain-warmup', {
       method: 'POST',
-      headers: buildRequestHeaders(userKeys, enginePrefsRef.current),
+      headers: buildRequestHeaders(userKeys, enginePrefsRef.current, undefined, uid),
       signal: controller.signal,
     })
       .catch(() => {
@@ -962,7 +1231,7 @@ export default function App() {
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [userKeys]);
+  }, [userKeys, authUser]);
 
   const handleTestKey = async (service: ApiKeyService) => {
     const key = (keyDrafts[service] || '').trim();
@@ -1016,6 +1285,125 @@ export default function App() {
     }
   };
 
+  const applyDeepgramState = (nextEnabled: boolean, nextKey: string) => {
+    deepgramKeyRef.current = nextKey;
+    deepgramEnabledRef.current = nextEnabled;
+    setDeepgramKey(nextKey);
+    setDeepgramEnabled(nextEnabled);
+    if (authUser) {
+      saveDeepgramEnabledPref(authUser.uid, nextEnabled);
+    }
+    lessonCacheRef.current.clear();
+    sentenceCacheRef.current.clear();
+  };
+
+  const handleChangeDeepgramVoice = (voiceId: string) => {
+    const valid = DEEPGRAM_VOICE_OPTIONS.some((opt) => opt.id === voiceId)
+      ? voiceId
+      : DEFAULT_DEEPGRAM_VOICE_ID;
+    deepgramVoiceRef.current = valid;
+    setDeepgramVoice(valid);
+    if (authUser) {
+      saveDeepgramVoicePref(authUser.uid, valid);
+    }
+    lessonCacheRef.current.clear();
+    sentenceCacheRef.current.clear();
+  };
+
+  const handleToggleDeepgram = () => {
+    setDeepgramMessage(null);
+    if (!deepgramEnabled) {
+      const candidateKey = (deepgramKey || deepgramDraft).trim();
+      if (!candidateKey) {
+        setDeepgramMessage(
+          'Ajoutez et enregistrez d’abord votre clé API Deepgram ci-dessous pour l’activer.'
+        );
+        return;
+      }
+      if (!deepgramKey && deepgramDraft.trim()) {
+        setDeepgramMessage(
+          'Cliquez d’abord sur « Enregistrer » pour sauvegarder votre clé Deepgram.'
+        );
+        return;
+      }
+      applyDeepgramState(true, deepgramKey);
+      setDeepgramMessage(
+        'Deepgram activé : Voix HD et Voix Standard servent automatiquement de secours.'
+      );
+    } else {
+      applyDeepgramState(false, deepgramKey);
+      setDeepgramMessage('Deepgram désactivé : vos voix gratuites sont utilisées.');
+    }
+  };
+
+  const handleTestDeepgramKey = async () => {
+    const key = deepgramDraft.trim();
+    if (!key) return;
+    setDeepgramTest({ busy: true });
+    try {
+      const response = await fetch('/api/test-key', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ service: 'deepgram', key }),
+      });
+      const payload = (await response.json().catch(() => ({}))) as {
+        ok?: boolean;
+        message?: string;
+      };
+      setDeepgramTest({
+        busy: false,
+        ok: Boolean(payload.ok),
+        message: payload.message || 'Test impossible.',
+      });
+    } catch {
+      setDeepgramTest({
+        busy: false,
+        ok: false,
+        message: 'Test impossible pour le moment.',
+      });
+    }
+  };
+
+  const handleSaveDeepgramKey = async () => {
+    if (!authUser || deepgramSaving) return;
+    setDeepgramSaving(true);
+    setDeepgramMessage(null);
+    try {
+      const trimmed = deepgramDraft.trim();
+      await saveDeepgramApiKey(authUser.uid, trimmed);
+      setDeepgramDraft(trimmed);
+      if (!trimmed) {
+        applyDeepgramState(false, '');
+        setDeepgramTest(null);
+        setDeepgramMessage('Clé Deepgram supprimée et mode payant désactivé.');
+      } else {
+        applyDeepgramState(deepgramEnabledRef.current, trimmed);
+        setDeepgramMessage('Clé Deepgram enregistrée.');
+      }
+    } catch {
+      setDeepgramMessage('Enregistrement impossible. Réessayez.');
+    } finally {
+      setDeepgramSaving(false);
+    }
+  };
+
+  const handleRemoveDeepgramKey = async () => {
+    if (!authUser || deepgramSaving) return;
+    setDeepgramSaving(true);
+    setDeepgramMessage(null);
+    try {
+      await saveDeepgramApiKey(authUser.uid, '');
+      setDeepgramDraft('');
+      setDeepgramTest(null);
+      applyDeepgramState(false, '');
+      setDeepgramMessage('Clé Deepgram supprimée et option désactivée.');
+    } catch {
+      setDeepgramMessage('Suppression impossible. Réessayez.');
+    } finally {
+      setDeepgramSaving(false);
+    }
+  };
+
   useEffect(() => {
     if (!isAdmin) {
       setAccessRequests([]);
@@ -1038,6 +1426,10 @@ export default function App() {
     if (interSentenceTimerRef.current !== null) {
       window.clearTimeout(interSentenceTimerRef.current);
       interSentenceTimerRef.current = null;
+    }
+    if (audioLoadingTimerRef.current !== null) {
+      window.clearTimeout(audioLoadingTimerRef.current);
+      audioLoadingTimerRef.current = null;
     }
   }, []);
 
@@ -1158,15 +1550,13 @@ export default function App() {
       if (!nextSentence) return;
       const ctx = activeLessonContextRef.current;
       const currentSpeed = playbackRateRef.current;
-      const matchingNextSrc =
-        nextSentence.audioBase64 &&
-        nextSentence.cachedSpeaker === ctx.speaker &&
-        nextSentence.cachedSpeed === currentSpeed
-          ? nextSentence.audioBase64
-          : undefined;
+      const matchingNextSrc = getMatchingSentenceAudioSrc(nextSentence, ctx.speaker, currentSpeed);
       const nextSrc =
-        sentenceCacheRef.current.get(
-          buildSentenceCacheKey(ctx.speaker, nextSentence.text, currentSpeed)
+        findCachedSentenceAudio(
+          sentenceCacheRef.current,
+          ctx.speaker,
+          nextSentence.text,
+          currentSpeed
         )?.audioBase64 || matchingNextSrc;
       if (nextSrc) {
         preloadStandbyAudio(nextSrc);
@@ -1278,12 +1668,19 @@ export default function App() {
       targetSpeed: number = playbackRateRef.current
     ): Promise<CachedSentenceAudio> => {
       const sentenceKey = buildSentenceCacheKey(targetSpeaker, text, targetSpeed);
-      const cached = sentenceCacheRef.current.get(sentenceKey);
+      const cached = findCachedSentenceAudio(
+        sentenceCacheRef.current,
+        targetSpeaker,
+        text,
+        targetSpeed
+      );
       if (cached) {
         return cached;
       }
 
-      const existingPromise = inFlightSentenceRef.current.get(sentenceKey);
+      const existingPromise =
+        inFlightSentenceRef.current.get(sentenceKey) ||
+        inFlightSentenceRef.current.get(buildFixedSpeedSentenceCacheKey(targetSpeaker, text));
       if (existingPromise) {
         return existingPromise;
       }
@@ -1294,7 +1691,16 @@ export default function App() {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
-              ...buildRequestHeaders(userKeysRef.current, enginePrefsRef.current),
+              ...buildRequestHeaders(
+                userKeysRef.current,
+                enginePrefsRef.current,
+                {
+                  enabled: deepgramEnabledRef.current,
+                  key: deepgramKeyRef.current,
+                  voice: deepgramVoiceRef.current,
+                },
+                authUserRef.current?.uid
+              ),
             },
             body: JSON.stringify({
               text,
@@ -1339,19 +1745,36 @@ export default function App() {
         }
 
         const resolvedEngine: VoiceEngine =
-          payload.engine === 'kokoro' ? 'kokoro' : 'edge-neural';
+          payload.engine === 'deepgram'
+            ? 'deepgram'
+            : payload.engine === 'kokoro'
+              ? 'kokoro'
+              : 'edge-neural';
         const result: CachedSentenceAudio = {
           audioBase64: payload.audioBase64,
           mimeType: payload.mimeType,
           engine: resolvedEngine,
         };
         sentenceCacheRef.current.set(sentenceKey, result);
+        if (isFixedSpeedEngine(resolvedEngine)) {
+          sentenceCacheRef.current.set(buildFixedSpeedSentenceCacheKey(targetSpeaker, text), result);
+        }
         return result;
       })().finally(() => {
         inFlightSentenceRef.current.delete(sentenceKey);
+        inFlightSentenceRef.current.delete(buildFixedSpeedSentenceCacheKey(targetSpeaker, text));
       });
 
       inFlightSentenceRef.current.set(sentenceKey, requestPromise);
+      if (
+        enginePrefsRef.current.voice === 'edge-neural' ||
+        (deepgramEnabledRef.current && Boolean(deepgramKeyRef.current.trim()))
+      ) {
+        inFlightSentenceRef.current.set(
+          buildFixedSpeedSentenceCacheKey(targetSpeaker, text),
+          requestPromise
+        );
+      }
       return requestPromise;
     },
     []
@@ -1374,6 +1797,7 @@ export default function App() {
                 mimeType: audio.mimeType,
                 cachedSpeaker: cachedSpeaker ?? s.cachedSpeaker,
                 cachedSpeed: cachedSpeed ?? s.cachedSpeed,
+                cachedEngine: audio.engine,
               }
             : s
         );
@@ -1442,7 +1866,7 @@ export default function App() {
       };
 
       // Use a single sequential worker for Kokoro so chunk 1 arrives as fast
-      // as possible without queue contention; Edge neural scales safely with 2 workers.
+      // as possible without queue contention; Edge neural / Deepgram scale cleanly with 3 workers.
       let nextCursor = 2;
       const runQueueWorker = async (startWithSecond: boolean) => {
         if (startWithSecond && sentenceTexts.length > 1) {
@@ -1457,8 +1881,8 @@ export default function App() {
       };
 
       const workers =
-        lessonEngine === 'edge-neural'
-          ? [runQueueWorker(true), runQueueWorker(false)]
+        lessonEngine === 'edge-neural' || lessonEngine === 'deepgram'
+          ? [runQueueWorker(true), runQueueWorker(false), runQueueWorker(false)]
           : [runQueueWorker(true)];
 
       void Promise.all(workers).then(() => {
@@ -1590,7 +2014,7 @@ export default function App() {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-            ...buildRequestHeaders(userKeysRef.current, enginePrefsRef.current),
+            ...buildRequestHeaders(userKeysRef.current, enginePrefsRef.current, undefined, authUserRef.current?.uid),
           },
           body: JSON.stringify({
             expression: cleaned,
@@ -1641,6 +2065,14 @@ export default function App() {
 
       const resolvedSpeaker = scriptPayload.speaker || speaker;
       const activeSpeed = playbackRateRef.current;
+      // Start fetching sentence 2 in parallel when Edge or Deepgram is selected so there is no gap after sentence 1.
+      const shouldWarmSecondNow =
+        sentenceTexts.length > 1 &&
+        (enginePrefsRef.current.voice === 'edge-neural' ||
+          (deepgramEnabledRef.current && Boolean(deepgramKeyRef.current.trim())));
+      if (shouldWarmSecondNow) {
+        void fetchSentenceAudio(sentenceTexts[1], resolvedSpeaker, activeSpeed).catch(() => {});
+      }
       const firstAudio = await fetchSentenceAudio(sentenceTexts[0], resolvedSpeaker, activeSpeed);
 
       if (prefetchSessionRef.current !== sessionId) return;
@@ -1653,10 +2085,14 @@ export default function App() {
             mimeType: firstAudio.mimeType,
             cachedSpeaker: resolvedSpeaker,
             cachedSpeed: activeSpeed,
+            cachedEngine: firstAudio.engine,
           };
         }
-        const cachedItem = sentenceCacheRef.current.get(
-          buildSentenceCacheKey(resolvedSpeaker, text, activeSpeed)
+        const cachedItem = findCachedSentenceAudio(
+          sentenceCacheRef.current,
+          resolvedSpeaker,
+          text,
+          activeSpeed
         );
         return cachedItem
           ? {
@@ -1665,6 +2101,7 @@ export default function App() {
               mimeType: cachedItem.mimeType,
               cachedSpeaker: resolvedSpeaker,
               cachedSpeed: activeSpeed,
+              cachedEngine: cachedItem.engine,
             }
           : { text };
       });
@@ -1750,7 +2187,9 @@ export default function App() {
       const requestPracticeOnce = async () => {
         let fetchHeaders: Record<string, string> = buildRequestHeaders(
           userKeysRef.current,
-          enginePrefsRef.current
+          enginePrefsRef.current,
+          undefined,
+          authUserRef.current?.uid
         );
         let fetchBody: BodyInit;
         let sizeKb: number | undefined;
@@ -1861,8 +2300,11 @@ export default function App() {
       const resolvedSpeaker = payload.speaker || speaker;
       const activeSpeed = playbackRateRef.current;
       const initialSentences: CoachSentence[] = sentenceTexts.map((text) => {
-        const cachedItem = sentenceCacheRef.current.get(
-          buildSentenceCacheKey(resolvedSpeaker, text, activeSpeed)
+        const cachedItem = findCachedSentenceAudio(
+          sentenceCacheRef.current,
+          resolvedSpeaker,
+          text,
+          activeSpeed
         );
         return cachedItem
           ? {
@@ -1871,6 +2313,7 @@ export default function App() {
               mimeType: cachedItem.mimeType,
               cachedSpeaker: resolvedSpeaker,
               cachedSpeed: activeSpeed,
+              cachedEngine: cachedItem.engine,
             }
           : { text };
       });
@@ -1899,7 +2342,16 @@ export default function App() {
 
       const firstAudioStartMs = Date.now();
       const firstSentenceCached = initialSentences[0]?.audioBase64;
-      setIsAudioLoading(!firstSentenceCached);
+      if (audioLoadingTimerRef.current !== null) {
+        window.clearTimeout(audioLoadingTimerRef.current);
+        audioLoadingTimerRef.current = null;
+      }
+      if (!firstSentenceCached) {
+        audioLoadingTimerRef.current = window.setTimeout(() => {
+          audioLoadingTimerRef.current = null;
+          setIsAudioLoading(true);
+        }, 220);
+      }
       console.time('[TIMING] (c) kokoro_first_audio');
 
       let firstAudio: CachedSentenceAudio;
@@ -1907,6 +2359,10 @@ export default function App() {
       try {
         firstAudio = await fetchSentenceAudio(sentenceTexts[0], resolvedSpeaker, activeSpeed);
       } finally {
+        if (audioLoadingTimerRef.current !== null) {
+          window.clearTimeout(audioLoadingTimerRef.current);
+          audioLoadingTimerRef.current = null;
+        }
         console.timeEnd('[TIMING] (c) kokoro_first_audio');
         firstAudioMs = Date.now() - firstAudioStartMs;
         console.log(`[TIMING] (c) kokoro_first_audio: ${firstAudioMs}ms`);
@@ -2393,15 +2849,17 @@ export default function App() {
     if (!targetSentence) return;
 
     const currentSpeed = playbackRateRef.current;
-    const cachedItem = sentenceCacheRef.current.get(
-      buildSentenceCacheKey(loadedSpeaker, targetSentence.text, currentSpeed)
+    const cachedItem = findCachedSentenceAudio(
+      sentenceCacheRef.current,
+      loadedSpeaker,
+      targetSentence.text,
+      currentSpeed
     );
-    const matchingSentenceSrc =
-      targetSentence.audioBase64 &&
-      targetSentence.cachedSpeaker === loadedSpeaker &&
-      targetSentence.cachedSpeed === currentSpeed
-        ? targetSentence.audioBase64
-        : undefined;
+    const matchingSentenceSrc = getMatchingSentenceAudioSrc(
+      targetSentence,
+      loadedSpeaker,
+      currentSpeed
+    );
     let src = cachedItem?.audioBase64 || matchingSentenceSrc;
 
     if (!src) {
@@ -2441,15 +2899,17 @@ export default function App() {
     const firstSentence = sentences[0];
     if (!firstSentence) return;
     const currentSpeed = playbackRateRef.current;
-    const cachedFirst = sentenceCacheRef.current.get(
-      buildSentenceCacheKey(loadedSpeaker, firstSentence.text, currentSpeed)
+    const cachedFirst = findCachedSentenceAudio(
+      sentenceCacheRef.current,
+      loadedSpeaker,
+      firstSentence.text,
+      currentSpeed
     );
-    const matchingFirstSrc =
-      firstSentence.audioBase64 &&
-      firstSentence.cachedSpeaker === loadedSpeaker &&
-      firstSentence.cachedSpeed === currentSpeed
-        ? firstSentence.audioBase64
-        : undefined;
+    const matchingFirstSrc = getMatchingSentenceAudioSrc(
+      firstSentence,
+      loadedSpeaker,
+      currentSpeed
+    );
     const firstSrc = cachedFirst?.audioBase64 || matchingFirstSrc;
     if (firstSrc) {
       await playAudioSource(firstSrc, 'sequence', 0, true);
@@ -2480,14 +2940,10 @@ export default function App() {
     }
 
     const currentSpeed = playbackRateRef.current;
-    const sentenceKey = buildSentenceCacheKey(loadedSpeaker, item.text, currentSpeed);
-    const matchingItemSrc =
-      item.audioBase64 &&
-      item.cachedSpeaker === loadedSpeaker &&
-      item.cachedSpeed === currentSpeed
-        ? item.audioBase64
-        : undefined;
-    const existingSrc = sentenceCacheRef.current.get(sentenceKey)?.audioBase64 || matchingItemSrc;
+    const matchingItemSrc = getMatchingSentenceAudioSrc(item, loadedSpeaker, currentSpeed);
+    const existingSrc =
+      findCachedSentenceAudio(sentenceCacheRef.current, loadedSpeaker, item.text, currentSpeed)
+        ?.audioBase64 || matchingItemSrc;
 
     if (existingSrc) {
       await playAudioSource(existingSrc, 'single', index, true);
@@ -2545,16 +3001,11 @@ export default function App() {
     const nextSentence = list[nextIdx];
     const ctx = activeLessonContextRef.current;
     const currentSpeed = playbackRateRef.current;
-    const matchingNextSrc =
-      nextSentence?.audioBase64 &&
-      nextSentence.cachedSpeaker === ctx.speaker &&
-      nextSentence.cachedSpeed === currentSpeed
-        ? nextSentence.audioBase64
-        : undefined;
-    const nextSrc =
-      sentenceCacheRef.current.get(
-        buildSentenceCacheKey(ctx.speaker, nextSentence?.text || '', currentSpeed)
-      )?.audioBase64 || matchingNextSrc;
+    const matchingNextSrc = getMatchingSentenceAudioSrc(nextSentence, ctx.speaker, currentSpeed);
+    const nextSrc = nextSentence
+      ? findCachedSentenceAudio(sentenceCacheRef.current, ctx.speaker, nextSentence.text, currentSpeed)
+          ?.audioBase64 || matchingNextSrc
+      : undefined;
 
     if (nextSrc) {
       scheduleNextPlay(nextSrc);
@@ -2567,9 +3018,21 @@ export default function App() {
       return;
     }
 
-    setIsAudioLoading(true);
+    if (audioLoadingTimerRef.current !== null) {
+      window.clearTimeout(audioLoadingTimerRef.current);
+      audioLoadingTimerRef.current = null;
+    }
+    audioLoadingTimerRef.current = window.setTimeout(() => {
+      audioLoadingTimerRef.current = null;
+      setIsAudioLoading(true);
+    }, 220);
+
     void fetchSentenceAudio(nextSentence.text, ctx.speaker, currentSpeed)
       .then((fetched) => {
+        if (audioLoadingTimerRef.current !== null) {
+          window.clearTimeout(audioLoadingTimerRef.current);
+          audioLoadingTimerRef.current = null;
+        }
         if (
           prefetchSessionRef.current !== sessionId ||
           sequenceAdvanceTokenRef.current !== advanceToken ||
@@ -2582,6 +3045,10 @@ export default function App() {
         scheduleNextPlay(fetched.audioBase64);
       })
       .catch(() => {
+        if (audioLoadingTimerRef.current !== null) {
+          window.clearTimeout(audioLoadingTimerRef.current);
+          audioLoadingTimerRef.current = null;
+        }
         setIsAudioLoading(false);
         if (
           prefetchSessionRef.current === sessionId &&
@@ -2611,93 +3078,137 @@ export default function App() {
     (item) => item.uid !== authUser?.uid && item.email.toLowerCase() !== ADMIN_EMAIL
   );
 
+  const showHeaderControls = headerControlsVisible || adminOpen || historyOpen || settingsOpen;
+
   return (
     <div className="min-h-dvh flex flex-col bg-[#F7F8FA] text-slate-900 pb-safe">
       <header className="h-16 bg-white border-b border-slate-200 shrink-0">
         <div className="max-w-2xl mx-auto h-full px-4 sm:px-6 flex items-center justify-between gap-2">
-          <div className="min-w-0">
+          <div
+            onClick={() => {
+              if (!adminOpen && !historyOpen && !settingsOpen) {
+                setHeaderControlsVisible(false);
+              }
+            }}
+            className="min-w-0 flex items-center gap-2.5 shrink-0"
+          >
+            <img
+              src="/assets/aistudio/icon-A1-512_b0cc2ce8.png"
+              alt="EXPRAVO"
+              className="w-8 h-8 rounded-lg object-cover shrink-0 shadow-xs"
+            />
             <span className="font-display text-lg font-semibold tracking-tight text-slate-900 block truncate">
-              HITS EXPRAVO
+              EXPRAVO
             </span>
           </div>
 
           {authUser && isAccessApproved && (
-            <div className="flex items-center gap-1.5 shrink-0">
-              {isAdmin && (
+            <div
+              role={showHeaderControls ? undefined : 'button'}
+              tabIndex={showHeaderControls ? undefined : 0}
+              aria-label={showHeaderControls ? undefined : 'Afficher les boutons'}
+              onClick={() => {
+                if (!showHeaderControls) {
+                  setHeaderControlsVisible(true);
+                }
+              }}
+              onKeyDown={(e) => {
+                if (!showHeaderControls && (e.key === 'Enter' || e.key === ' ')) {
+                  e.preventDefault();
+                  setHeaderControlsVisible(true);
+                }
+              }}
+              className={`flex-1 h-full min-w-[120px] flex items-center justify-end ${
+                showHeaderControls ? '' : 'cursor-pointer'
+              }`}
+            >
+              <div
+                className={`flex items-center gap-1.5 shrink-0 transition-opacity duration-200 ${
+                  showHeaderControls ? 'opacity-100 pointer-events-auto' : 'opacity-0 pointer-events-none'
+                }`}
+              >
+                {isAdmin && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setHeaderControlsVisible(true);
+                      setAdminOpen((prev) => !prev);
+                      setSettingsOpen(false);
+                      setHistoryOpen(false);
+                    }}
+                    aria-label="Administration"
+                    title="Admin"
+                    aria-expanded={adminOpen}
+                    aria-controls="coach-admin-panel"
+                    className={`relative min-h-[38px] min-w-[38px] px-2 rounded-xl border text-xs font-semibold flex items-center justify-center gap-1 transition-colors shrink-0 ${
+                      adminOpen
+                        ? 'border-blue-600 bg-blue-50 text-blue-700'
+                        : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                    }`}
+                  >
+                    <ShieldCheck className="w-4 h-4 shrink-0" />
+                    {pendingRequestsCount > 0 && (
+                      <span className="text-[11px] font-mono tabular-nums text-blue-700">
+                        {pendingRequestsCount}
+                      </span>
+                    )}
+                  </button>
+                )}
+
                 <button
                   type="button"
-                  onClick={() => {
-                    setAdminOpen((prev) => !prev);
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setHeaderControlsVisible(true);
+                    setHistoryOpen((prev) => !prev);
+                    setHistoryMenuOpen(false);
+                    setHistoryConfirmClear(false);
+                    setConfirmDeleteItemId(null);
                     setSettingsOpen(false);
-                    setHistoryOpen(false);
+                    setAdminOpen(false);
                   }}
-                  aria-label="Administration"
-                  title="Admin"
-                  aria-expanded={adminOpen}
-                  aria-controls="coach-admin-panel"
-                  className={`relative min-h-[38px] min-w-[38px] px-2 rounded-xl border text-xs font-semibold flex items-center justify-center gap-1 transition-colors shrink-0 ${
-                    adminOpen
+                  aria-label="Historique"
+                  title="Historique"
+                  aria-expanded={historyOpen}
+                  aria-controls="coach-history-panel"
+                  className={`min-h-[38px] min-w-[38px] rounded-xl border flex items-center justify-center transition-colors shrink-0 ${
+                    historyOpen
                       ? 'border-blue-600 bg-blue-50 text-blue-700'
                       : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
                   }`}
                 >
-                  <ShieldCheck className="w-4 h-4 shrink-0" />
-                  {pendingRequestsCount > 0 && (
-                    <span className="text-[11px] font-mono tabular-nums text-blue-700">
-                      {pendingRequestsCount}
-                    </span>
+                  <History className="w-4 h-4 shrink-0" />
+                </button>
+
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setHeaderControlsVisible(true);
+                    setSettingsOpen((prev) => !prev);
+                    setHistoryOpen(false);
+                    setAdminOpen(false);
+                  }}
+                  aria-label="Paramètres"
+                  title="Paramètres"
+                  aria-expanded={settingsOpen}
+                  aria-controls="coach-settings-panel"
+                  className={`relative min-h-[38px] min-w-[38px] rounded-xl border flex items-center justify-center transition-colors shrink-0 ${
+                    settingsOpen
+                      ? 'border-blue-600 bg-blue-50 text-blue-700'
+                      : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                  }`}
+                >
+                  <Settings className="w-4 h-4 shrink-0" />
+                  {keysLoaded && !userKeys.gemini && !userKeys.groq && (
+                    <span
+                      aria-hidden="true"
+                      className="absolute top-1.5 right-1.5 w-1.5 h-1.5 rounded-full bg-amber-500"
+                    />
                   )}
                 </button>
-              )}
-
-              <button
-                type="button"
-                onClick={() => {
-                  setHistoryOpen((prev) => !prev);
-                  setHistoryMenuOpen(false);
-                  setHistoryConfirmClear(false);
-                  setConfirmDeleteItemId(null);
-                  setSettingsOpen(false);
-                  setAdminOpen(false);
-                }}
-                aria-label="Historique"
-                title="Historique"
-                aria-expanded={historyOpen}
-                aria-controls="coach-history-panel"
-                className={`min-h-[38px] min-w-[38px] rounded-xl border flex items-center justify-center transition-colors shrink-0 ${
-                  historyOpen
-                    ? 'border-blue-600 bg-blue-50 text-blue-700'
-                    : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
-                }`}
-              >
-                <History className="w-4 h-4 shrink-0" />
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  setSettingsOpen((prev) => !prev);
-                  setHistoryOpen(false);
-                  setAdminOpen(false);
-                }}
-                aria-label="Paramètres"
-                title="Paramètres"
-                aria-expanded={settingsOpen}
-                aria-controls="coach-settings-panel"
-                className={`relative min-h-[38px] min-w-[38px] rounded-xl border flex items-center justify-center transition-colors shrink-0 ${
-                  settingsOpen
-                    ? 'border-blue-600 bg-blue-50 text-blue-700'
-                    : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
-                }`}
-              >
-                <Settings className="w-4 h-4 shrink-0" />
-                {keysLoaded && !userKeys.gemini && !userKeys.groq && (
-                  <span
-                    aria-hidden="true"
-                    className="absolute top-1.5 right-1.5 w-1.5 h-1.5 rounded-full bg-amber-500"
-                  />
-                )}
-              </button>
+              </div>
             </div>
           )}
         </div>
@@ -2716,12 +3227,17 @@ export default function App() {
             aria-label="Connexion requise"
             className="bg-white border border-slate-200 rounded-2xl p-6 sm:p-7 space-y-4 my-auto"
           >
-            <div className="space-y-1.5">
+            <div className="space-y-2.5">
+              <img
+                src="/assets/aistudio/icon-A1-512_b0cc2ce8.png"
+                alt="EXPRAVO"
+                className="w-12 h-12 rounded-xl object-cover shadow-xs"
+              />
               <h1 className="font-display text-xl font-semibold text-slate-900">
                 Connexion requise
               </h1>
               <p className="text-sm text-slate-600 leading-relaxed">
-                Connectez-vous avec votre email Google pour utiliser Expression Coach. Chaque nouvel utilisateur doit être accepté par l’administrateur.
+                Connectez-vous avec votre email Google pour utiliser EXPRAVO. Chaque nouvel utilisateur doit être accepté par l’administrateur.
               </p>
             </div>
 
@@ -2982,55 +3498,61 @@ export default function App() {
                   </span>
                 </div>
 
-                <div className="rounded-xl border border-blue-200 bg-blue-50 p-3.5 space-y-2.5">
-                  <p className="text-xs font-semibold text-blue-900">Lien de l’app à partager</p>
-                  <div className="flex items-center gap-2">
-                    <input
-                      readOnly
-                      value={window.location.origin}
-                      onFocus={(e) => e.currentTarget.select()}
-                      className="min-w-0 flex-1 rounded-lg border border-blue-200 bg-white px-3 py-2 text-xs text-slate-900"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => {
-                        void navigator.clipboard
-                          ?.writeText(window.location.origin)
-                          .then(() => {
-                            setAppLinkCopied(true);
-                            window.setTimeout(() => setAppLinkCopied(false), 2000);
-                          })
-                          .catch(() => {});
-                      }}
-                      className="min-h-[36px] shrink-0 rounded-lg bg-blue-600 px-3 text-xs font-semibold text-white hover:bg-blue-700"
-                    >
-                      {appLinkCopied ? 'Copié ✓' : 'Copier'}
-                    </button>
-                  </div>
-                  <ul className="space-y-1 text-xs text-slate-700">
-                    <li>
-                      <span className="font-semibold">Android :</span> ouvrir dans Chrome, puis « Installer l’application ».
-                    </li>
-                    <li>
-                      <span className="font-semibold">iPhone :</span> ouvrir dans Safari, puis Partager → « Sur l’écran d’accueil ».
-                    </li>
-                    <li>Ensuite, validez la demande de la personne ci-dessous.</li>
-                  </ul>
-                </div>
-
-                <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 space-y-2">
-                  <p className="text-xs font-semibold text-slate-900">Nom de domaine (optionnel)</p>
-                  <p className="text-xs text-slate-700">
-                    Un nom de domaine, par exemple « monsite.com », remplace l’adresse onrender.com dans le lien. Il s’achète une fois par an sur un site comme Namecheap, puis on le connecte à Render (Settings → Custom Domains).
-                  </p>
-                  <a
-                    href="https://www.namecheap.com/"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex min-h-[36px] items-center rounded-lg bg-slate-900 px-3 text-xs font-semibold text-white hover:bg-slate-700"
+                <div className="rounded-xl border border-blue-200 bg-blue-50 overflow-hidden">
+                  <button
+                    type="button"
+                    aria-expanded={shareLinkOpen}
+                    onClick={() => setShareLinkOpen((prev) => !prev)}
+                    className="w-full min-h-[44px] px-3.5 py-2.5 flex items-center justify-between gap-2 text-left hover:bg-blue-100/60 transition-colors"
                   >
-                    Ouvrir Namecheap
-                  </a>
+                    <span className="text-xs font-semibold text-blue-900">
+                      Lien de l’app à partager
+                    </span>
+                    <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-blue-700 shrink-0">
+                      <span>{shareLinkOpen ? 'Réduire' : 'Afficher'}</span>
+                      <ChevronDown
+                        className={`w-3.5 h-3.5 transition-transform ${
+                          shareLinkOpen ? 'rotate-180' : ''
+                        }`}
+                      />
+                    </span>
+                  </button>
+                  {shareLinkOpen && (
+                    <div className="px-3.5 pb-3.5 pt-2 border-t border-blue-200/70 space-y-2.5">
+                      <div className="flex items-center gap-2">
+                        <input
+                          readOnly
+                          value={publishAppUrl}
+                          onFocus={(e) => e.currentTarget.select()}
+                          className="min-w-0 flex-1 rounded-lg border border-blue-200 bg-white px-3 py-2 text-xs text-slate-900"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void navigator.clipboard
+                              ?.writeText(publishAppUrl)
+                              .then(() => {
+                                setAppLinkCopied(true);
+                                window.setTimeout(() => setAppLinkCopied(false), 2000);
+                              })
+                              .catch(() => {});
+                          }}
+                          className="min-h-[36px] shrink-0 rounded-lg bg-blue-600 px-3 text-xs font-semibold text-white hover:bg-blue-700"
+                        >
+                          {appLinkCopied ? 'Copié ✓' : 'Copier'}
+                        </button>
+                      </div>
+                      <ul className="space-y-1 text-xs text-slate-700">
+                        <li>
+                          <span className="font-semibold">Android :</span> ouvrir dans Chrome, puis « Installer l’application ».
+                        </li>
+                        <li>
+                          <span className="font-semibold">iPhone :</span> ouvrir dans Safari, puis Partager → « Sur l’écran d’accueil ».
+                        </li>
+                        <li>Ensuite, validez la demande de la personne ci-dessous.</li>
+                      </ul>
+                    </div>
+                  )}
                 </div>
 
                 {managedRequests.length === 0 ? (
@@ -3117,15 +3639,15 @@ export default function App() {
               <section
                 id="coach-settings-panel"
                 aria-label="Paramètres"
-                className="bg-white border border-slate-200 rounded-2xl p-5 space-y-4"
+                className="bg-white border border-slate-200 rounded-2xl p-3 sm:p-5 space-y-3 sm:space-y-4"
               >
                 <div className="flex items-center justify-between gap-2">
                   <button
                     type="button"
                     onClick={() => setSettingsOpen(false)}
-                    className="min-h-[40px] -ml-1 px-2.5 rounded-lg flex items-center gap-1.5 text-sm font-semibold text-blue-700 hover:bg-blue-50 transition-colors"
+                    className="min-h-[34px] sm:min-h-[38px] -ml-1 px-2 rounded-lg flex items-center gap-1 text-xs sm:text-sm font-semibold text-blue-700 hover:bg-blue-50 transition-colors shrink-0"
                   >
-                    <ArrowLeft className="w-4 h-4 shrink-0" />
+                    <ArrowLeft className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
                     <span>Retour</span>
                   </button>
 
@@ -3133,9 +3655,9 @@ export default function App() {
                     type="button"
                     disabled={authBusy}
                     onClick={() => void handleGoogleSyncToggle()}
-                    className="min-h-[34px] max-w-[200px] px-2.5 py-1 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-medium text-slate-700 flex items-center gap-1.5 whitespace-nowrap disabled:opacity-50"
+                    className="min-h-[30px] sm:min-h-[34px] max-w-[168px] sm:max-w-[220px] px-2 sm:px-2.5 py-1 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-[11px] sm:text-xs font-medium text-slate-700 flex items-center gap-1 whitespace-nowrap disabled:opacity-50"
                   >
-                    <LogOut className="w-3.5 h-3.5 shrink-0" />
+                    <LogOut className="w-3 h-3 sm:w-3.5 sm:h-3.5 shrink-0" />
                     <span className="truncate">{authUser.email || 'Compte'} · Quitter</span>
                   </button>
                 </div>
@@ -3143,21 +3665,21 @@ export default function App() {
                 <div
                   role="tablist"
                   aria-label="Catégories de paramètres"
-                  className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-xl"
+                  className="grid grid-cols-3 gap-1 p-1 bg-slate-100 rounded-xl"
                 >
                   <button
                     type="button"
                     role="tab"
                     aria-selected={settingsTab === 'voice'}
                     onClick={() => setSettingsTab('voice')}
-                    className={`min-h-[40px] px-3 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors ${
+                    className={`min-h-[34px] sm:min-h-[38px] px-1.5 sm:px-2 rounded-lg text-[11px] sm:text-xs font-semibold flex items-center justify-center gap-1 sm:gap-1.5 transition-colors whitespace-nowrap ${
                       settingsTab === 'voice'
                         ? 'bg-white text-slate-900 shadow-xs'
                         : 'text-slate-600 hover:text-slate-900'
                     }`}
                   >
-                    <SlidersHorizontal className="w-3.5 h-3.5 shrink-0" />
-                    <span>Paramètres voix</span>
+                    <SlidersHorizontal className="w-3 h-3 sm:w-3.5 sm:h-3.5 shrink-0" />
+                    <span>Voix</span>
                   </button>
 
                   <button
@@ -3165,13 +3687,13 @@ export default function App() {
                     role="tab"
                     aria-selected={settingsTab === 'keys'}
                     onClick={() => setSettingsTab('keys')}
-                    className={`min-h-[40px] px-3 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors ${
+                    className={`min-h-[34px] sm:min-h-[38px] px-1.5 sm:px-2 rounded-lg text-[11px] sm:text-xs font-semibold flex items-center justify-center gap-1 sm:gap-1.5 transition-colors whitespace-nowrap ${
                       settingsTab === 'keys'
                         ? 'bg-white text-slate-900 shadow-xs'
                         : 'text-slate-600 hover:text-slate-900'
                     }`}
                   >
-                    <KeyRound className="w-3.5 h-3.5 shrink-0" />
+                    <KeyRound className="w-3 h-3 sm:w-3.5 sm:h-3.5 shrink-0" />
                     <span>Mes clés</span>
                     {keysLoaded && !userKeys.gemini && !userKeys.groq && (
                       <span
@@ -3180,44 +3702,226 @@ export default function App() {
                       />
                     )}
                   </button>
+
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={settingsTab === 'deepgram'}
+                    onClick={() => setSettingsTab('deepgram')}
+                    className={`min-h-[34px] sm:min-h-[38px] px-1.5 sm:px-2 rounded-lg text-[11px] sm:text-xs font-semibold flex items-center justify-center gap-1 sm:gap-1.5 transition-colors whitespace-nowrap ${
+                      settingsTab === 'deepgram'
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    <Volume2 className="w-3 h-3 sm:w-3.5 sm:h-3.5 shrink-0" />
+                    <span>Deepgram</span>
+                    {deepgramEnabled && (
+                      <span
+                        aria-hidden="true"
+                        className="w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0"
+                      />
+                    )}
+                  </button>
                 </div>
 
-                {settingsTab === 'keys' ? (
-                  <div className="space-y-4">
-                    <div className="space-y-1">
-                      <h2 className="text-sm font-semibold text-slate-900">
-                        Mes clés API personnelles
-                      </h2>
-                      <p className="text-xs text-slate-500 leading-relaxed">
-                        Chaque compte utilise ses propres clés gratuites : vos limites ne sont jamais partagées avec les autres.
-                        Vos clés ne sont visibles que par vous. Ajoutez au minimum ROOD ou KALHALHA.
-                      </p>
+                {settingsTab === 'deepgram' ? (
+                  <div className="space-y-3 sm:space-y-4">
+                    <h2 className="text-[13px] sm:text-sm font-semibold text-slate-900">
+                      Deepgram (service payant séparé)
+                    </h2>
+
+                    <div className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5 sm:p-3.5 flex items-center justify-between gap-2.5">
+                      <div className="min-w-0 space-y-0.5">
+                        <p className="text-xs font-semibold text-slate-900">
+                          Activer Deepgram
+                        </p>
+                        <p className="text-[10.5px] sm:text-[11px] text-slate-500 leading-snug">
+                          {deepgramEnabled
+                            ? 'Actif : Voix HD et Voix Standard en secours auto.'
+                            : 'Désactivé : voix gratuites uniquement.'}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={deepgramEnabled}
+                        aria-label="Activer la voix Deepgram"
+                        onClick={handleToggleDeepgram}
+                        className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 ${
+                          deepgramEnabled ? 'bg-emerald-600' : 'bg-slate-300'
+                        }`}
+                      >
+                        <span
+                          className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition-transform ${
+                            deepgramEnabled ? 'translate-x-6' : 'translate-x-1'
+                          }`}
+                        />
+                      </button>
                     </div>
+
+                    <div className="space-y-1">
+                      <label
+                        htmlFor="deepgram-voice-select"
+                        className="block text-[11px] sm:text-xs font-semibold text-slate-800"
+                      >
+                        Voix Deepgram (Aura-2)
+                      </label>
+                      <select
+                        id="deepgram-voice-select"
+                        value={deepgramVoice}
+                        onChange={(e) => handleChangeDeepgramVoice(e.target.value)}
+                        className="w-full min-h-[38px] sm:min-h-[42px] rounded-lg sm:rounded-xl border border-slate-200 bg-slate-50 px-2.5 sm:px-3.5 py-1.5 sm:py-2 text-xs sm:text-sm font-medium text-slate-900 focus:bg-white focus:border-blue-600 focus:outline-none"
+                      >
+                        {DEEPGRAM_VOICE_OPTIONS.map((opt) => (
+                          <option key={opt.id} value={opt.id}>
+                            {opt.name} — {opt.tag}, {opt.description}
+                          </option>
+                        ))}
+                      </select>
+                      {(() => {
+                        const activeDg =
+                          DEEPGRAM_VOICE_OPTIONS.find((opt) => opt.id === deepgramVoice) ??
+                          DEEPGRAM_VOICE_OPTIONS[0];
+                        return (
+                          <p className="text-[10.5px] sm:text-[11px] text-slate-500 truncate">
+                            {activeDg.name} · {activeDg.tag}, {activeDg.description}
+                          </p>
+                        );
+                      })()}
+                    </div>
+
+                    {!deepgramLoaded ? (
+                      <div className="flex items-center gap-2 text-xs text-slate-500">
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        <span>Chargement...</span>
+                      </div>
+                    ) : (
+                      <div className="space-y-2.5 sm:space-y-3">
+                        <div className="space-y-1">
+                          <label
+                            htmlFor="deepgram-api-key"
+                            className="text-[11px] sm:text-xs font-semibold text-slate-800 flex items-center gap-1.5"
+                          >
+                            <span>Clé API Deepgram</span>
+                            <span className="text-[9.5px] sm:text-[10px] font-medium text-amber-800 bg-amber-50 border border-amber-200 px-1.5 py-0.5 rounded">
+                              payant
+                            </span>
+                          </label>
+                          <div className="flex items-center gap-1.5 sm:gap-2">
+                            <input
+                              id="deepgram-api-key"
+                              type="password"
+                              autoComplete="off"
+                              spellCheck={false}
+                              value={deepgramDraft}
+                              onChange={(e) => {
+                                setDeepgramDraft(e.target.value);
+                                setDeepgramTest(null);
+                                setDeepgramMessage(null);
+                              }}
+                              placeholder="Collez votre clé Deepgram ici"
+                              className="flex-1 min-w-0 min-h-[38px] sm:min-h-[42px] px-2.5 sm:px-3 rounded-lg sm:rounded-xl border border-slate-200 bg-white text-xs sm:text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                            />
+                            <button
+                              type="button"
+                              disabled={!deepgramDraft.trim() || deepgramTest?.busy}
+                              onClick={() => void handleTestDeepgramKey()}
+                              className="min-h-[38px] sm:min-h-[42px] px-2.5 sm:px-3 rounded-lg sm:rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-[11px] sm:text-xs font-semibold text-slate-700 disabled:opacity-50 shrink-0"
+                            >
+                              {deepgramTest?.busy ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              ) : (
+                                'Tester'
+                              )}
+                            </button>
+                          </div>
+                          {deepgramTest?.message && (
+                            <p
+                              className={`text-[11px] sm:text-xs ${
+                                deepgramTest.ok ? 'text-emerald-700' : 'text-red-600'
+                              }`}
+                            >
+                              {deepgramTest.ok ? '✅' : '❌'} {deepgramTest.message}
+                            </p>
+                          )}
+                          <p className="text-[10.5px] sm:text-[11px] text-slate-500">
+                            <a
+                              href="https://console.deepgram.com/"
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="text-blue-700 underline"
+                            >
+                              console.deepgram.com
+                            </a>
+                          </p>
+                        </div>
+
+                        {deepgramMessage && (
+                          <p className="text-[11px] sm:text-xs font-medium text-slate-700 bg-slate-50 border border-slate-200 rounded-lg sm:rounded-xl px-2.5 py-2">
+                            {deepgramMessage}
+                          </p>
+                        )}
+
+                        <div className="flex items-center gap-1.5 sm:gap-2">
+                          <button
+                            type="button"
+                            disabled={deepgramSaving}
+                            onClick={() => void handleSaveDeepgramKey()}
+                            className="flex-1 min-h-[38px] sm:min-h-[42px] px-3 sm:px-4 py-1.5 sm:py-2 rounded-lg sm:rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs sm:text-sm font-semibold flex items-center justify-center gap-1.5 sm:gap-2 disabled:opacity-50"
+                          >
+                            {deepgramSaving ? (
+                              <Loader2 className="w-3.5 h-3.5 sm:w-4 sm:h-4 animate-spin" />
+                            ) : (
+                              <Check className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
+                            )}
+                            <span>Enregistrer</span>
+                          </button>
+                          {deepgramKey && (
+                            <button
+                              type="button"
+                              disabled={deepgramSaving}
+                              onClick={() => void handleRemoveDeepgramKey()}
+                              className="min-h-[38px] sm:min-h-[42px] px-2.5 sm:px-3.5 py-1.5 sm:py-2 rounded-lg sm:rounded-xl border border-red-200 bg-red-50 hover:bg-red-100 text-red-700 text-[11px] sm:text-xs font-semibold flex items-center justify-center gap-1 sm:gap-1.5 disabled:opacity-50 shrink-0"
+                            >
+                              <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                              <span>Supprimer</span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                ) : settingsTab === 'keys' ? (
+                  <div className="space-y-3 sm:space-y-4">
+                    <h2 className="text-[13px] sm:text-sm font-semibold text-slate-900">
+                      Mes clés API personnelles
+                    </h2>
 
                     {!keysLoaded ? (
                       <div className="flex items-center gap-2 text-xs text-slate-500">
-                        <Loader2 className="w-4 h-4 animate-spin" />
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
                         <span>Chargement de vos clés...</span>
                       </div>
                     ) : (
-                      <div className="space-y-3">
+                      <div className="space-y-2.5 sm:space-y-3">
                         {API_KEY_FIELDS.map((field) => {
                           const test = keyTests[field.id];
                           const value = keyDrafts[field.id] || '';
                           return (
-                            <div key={field.id} className="space-y-1.5">
+                            <div key={field.id} className="space-y-1">
                               <label
                                 htmlFor={`key-${field.id}`}
-                                className="text-xs font-semibold text-slate-800 flex items-center gap-1.5 flex-wrap"
+                                className="text-[11px] sm:text-xs font-semibold text-slate-800 flex items-center gap-1.5 flex-wrap"
                               >
                                 <span>{field.label}</span>
                                 {field.required && (
-                                  <span className="text-[10px] font-medium text-blue-700 bg-blue-50 px-1.5 py-0.5 rounded">
+                                  <span className="text-[9.5px] sm:text-[10px] font-medium text-blue-700 bg-blue-50 px-1.5 py-0.5 rounded">
                                     recommandé
                                   </span>
                                 )}
                               </label>
-                              <div className="flex items-center gap-2">
+                              <div className="flex items-center gap-1.5 sm:gap-2">
                                 <input
                                   id={`key-${field.id}`}
                                   type="password"
@@ -3229,24 +3933,24 @@ export default function App() {
                                     setKeyTests((prev) => ({ ...prev, [field.id]: undefined }));
                                   }}
                                   placeholder="Collez votre clé ici"
-                                  className="flex-1 min-w-0 min-h-[42px] px-3 rounded-xl border border-slate-200 bg-white text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                                  className="flex-1 min-w-0 min-h-[38px] sm:min-h-[42px] px-2.5 sm:px-3 rounded-lg sm:rounded-xl border border-slate-200 bg-white text-xs sm:text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500"
                                 />
                                 <button
                                   type="button"
                                   disabled={!value.trim() || test?.busy}
                                   onClick={() => void handleTestKey(field.id)}
-                                  className="min-h-[42px] px-3 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-semibold text-slate-700 disabled:opacity-50 shrink-0"
+                                  className="min-h-[38px] sm:min-h-[42px] px-2.5 sm:px-3 rounded-lg sm:rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-[11px] sm:text-xs font-semibold text-slate-700 disabled:opacity-50 shrink-0"
                                 >
-                                  {test?.busy ? <Loader2 className="w-4 h-4 animate-spin" /> : 'Tester'}
+                                  {test?.busy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : 'Tester'}
                                 </button>
                               </div>
                               {test?.message && (
-                                <p className={`text-xs ${test.ok ? 'text-emerald-700' : 'text-red-600'}`}>
+                                <p className={`text-[11px] sm:text-xs ${test.ok ? 'text-emerald-700' : 'text-red-600'}`}>
                                   {test.ok ? '✅' : '❌'} {test.message}
                                 </p>
                               )}
-                              <p className="text-[11px] text-slate-500 leading-relaxed">
-                                {field.hint} Clé gratuite :{' '}
+                              <p className="text-[10.5px] sm:text-[11px] text-slate-500 leading-snug">
+                                {field.hint}{' '}
                                 <a
                                   href={field.url}
                                   target="_blank"
@@ -3261,7 +3965,7 @@ export default function App() {
                         })}
 
                         {keysMessage && (
-                          <p className="text-xs font-medium text-slate-700 bg-slate-50 border border-slate-200 rounded-xl px-3 py-2">
+                          <p className="text-[11px] sm:text-xs font-medium text-slate-700 bg-slate-50 border border-slate-200 rounded-lg sm:rounded-xl px-2.5 py-2">
                             {keysMessage}
                           </p>
                         )}
@@ -3270,26 +3974,24 @@ export default function App() {
                           type="button"
                           disabled={keysSaving}
                           onClick={() => void handleSaveKeys()}
-                          className="w-full min-h-[44px] px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold flex items-center justify-center gap-2 disabled:opacity-50"
+                          className="w-full min-h-[38px] sm:min-h-[42px] px-3 sm:px-4 py-1.5 sm:py-2 rounded-lg sm:rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs sm:text-sm font-semibold flex items-center justify-center gap-1.5 sm:gap-2 disabled:opacity-50"
                         >
-                          {keysSaving ? <Loader2 className="w-4 h-4 animate-spin" /> : <Check className="w-4 h-4" />}
+                          {keysSaving ? <Loader2 className="w-3.5 h-3.5 sm:w-4 sm:h-4 animate-spin" /> : <Check className="w-3.5 h-3.5 sm:w-4 sm:h-4" />}
                           <span>Enregistrer mes clés</span>
                         </button>
                       </div>
                     )}
                   </div>
                 ) : (
-                  <div className="space-y-4">
-                    <div className="flex items-center justify-between gap-2">
-                      <h2 className="text-sm font-semibold text-slate-900">
-                        Voix du coach
-                      </h2>
-                    </div>
+                  <div className="space-y-3 sm:space-y-4">
+                    <h2 className="text-[13px] sm:text-sm font-semibold text-slate-900">
+                      Voix du coach
+                    </h2>
 
-            <div className="space-y-2">
+            <div className="space-y-1.5">
               <label
                 htmlFor="coach-voice-select"
-                className="block text-xs font-medium text-slate-700"
+                className="block text-[11px] sm:text-xs font-medium text-slate-700"
               >
                 Sélectionner une voix anglaise
               </label>
@@ -3298,7 +4000,7 @@ export default function App() {
                 disabled={isLoading}
                 value={speaker}
                 onChange={(e) => setSpeaker(e.target.value as CoachSpeakerId)}
-                className="w-full min-h-[46px] rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-sm font-medium text-slate-900 focus:bg-white focus:border-blue-600 focus:outline-none disabled:opacity-50"
+                className="w-full min-h-[38px] sm:min-h-[44px] rounded-lg sm:rounded-xl border border-slate-200 bg-slate-50 px-2.5 sm:px-3.5 py-1.5 sm:py-2 text-xs sm:text-sm font-medium text-slate-900 focus:bg-white focus:border-blue-600 focus:outline-none disabled:opacity-50"
               >
                 {SPEAKER_OPTIONS.map((opt) => (
                   <option key={opt.id} value={opt.id}>
@@ -3306,30 +4008,30 @@ export default function App() {
                   </option>
                 ))}
               </select>
-              <p className="text-xs text-slate-500">
+              <p className="text-[10.5px] sm:text-xs text-slate-500 truncate">
                 {activeSpeakerOption.name} · {activeSpeakerOption.tag}, {activeSpeakerOption.description}
               </p>
             </div>
 
-            <div className="space-y-2 border-t border-slate-100 pt-4">
+            <div className="space-y-1.5 border-t border-slate-100 pt-3 sm:pt-4">
               <div className="flex items-center justify-between gap-2">
                 <label
                   htmlFor="playback-speed-slider"
-                  className="text-xs font-medium text-slate-700"
+                  className="text-[11px] sm:text-xs font-medium text-slate-700 whitespace-nowrap"
                 >
                   Vitesse de lecture
                 </label>
-                <div className="flex items-center gap-1.5">
+                <div className="flex items-center gap-1 sm:gap-1.5">
                   <button
                     type="button"
                     aria-label="Ralentir de 0.01x"
                     disabled={playbackRate <= MIN_PLAYBACK_RATE}
                     onClick={() => setPlaybackRate((prev) => clampPlaybackRate(prev - PLAYBACK_RATE_STEP))}
-                    className="min-h-[36px] min-w-[36px] rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-sm font-mono font-semibold text-slate-700 disabled:opacity-40"
+                    className="min-h-[30px] min-w-[30px] sm:min-h-[34px] sm:min-w-[34px] rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs sm:text-sm font-mono font-semibold text-slate-700 disabled:opacity-40"
                   >
                     −
                   </button>
-                  <span className="min-w-[56px] text-center text-sm font-mono tabular-nums font-semibold text-blue-600">
+                  <span className="min-w-[44px] sm:min-w-[52px] text-center text-xs sm:text-sm font-mono tabular-nums font-semibold text-blue-600">
                     {formatPlaybackRate(playbackRate)}
                   </span>
                   <button
@@ -3337,7 +4039,7 @@ export default function App() {
                     aria-label="Accélérer de 0.01x"
                     disabled={playbackRate >= MAX_PLAYBACK_RATE}
                     onClick={() => setPlaybackRate((prev) => clampPlaybackRate(prev + PLAYBACK_RATE_STEP))}
-                    className="min-h-[36px] min-w-[36px] rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-sm font-mono font-semibold text-slate-700 disabled:opacity-40"
+                    className="min-h-[30px] min-w-[30px] sm:min-h-[34px] sm:min-w-[34px] rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs sm:text-sm font-mono font-semibold text-slate-700 disabled:opacity-40"
                   >
                     +
                   </button>
@@ -3345,7 +4047,7 @@ export default function App() {
                     <button
                       type="button"
                       onClick={() => setPlaybackRate(1)}
-                      className="ml-1 text-xs font-medium text-slate-500 hover:text-slate-900 underline underline-offset-2"
+                      className="ml-0.5 text-[11px] sm:text-xs font-medium text-slate-500 hover:text-slate-900 underline underline-offset-2"
                     >
                       1x
                     </button>
@@ -3353,8 +4055,8 @@ export default function App() {
                 </div>
               </div>
 
-              <div className="pt-1">
-                <div className="min-h-[44px] flex items-center">
+              <div>
+                <div className="min-h-[34px] sm:min-h-[40px] flex items-center">
                   <input
                     id="playback-speed-slider"
                     type="range"
@@ -3368,13 +4070,13 @@ export default function App() {
                   />
                 </div>
 
-                <div className="flex items-center justify-between text-[11px] font-mono tabular-nums text-slate-400">
+                <div className="flex items-center justify-between text-[10.5px] sm:text-[11px] font-mono tabular-nums text-slate-400">
                   {SPEED_MARKS.map((mark) => (
                     <button
                       key={mark}
                       type="button"
                       onClick={() => setPlaybackRate(mark)}
-                      className={`py-1 px-1 transition-colors ${
+                      className={`py-0.5 px-1 transition-colors ${
                         playbackRate === mark
                           ? 'text-blue-600 font-semibold'
                           : 'hover:text-slate-700'
@@ -3387,7 +4089,7 @@ export default function App() {
               </div>
             </div>
 
-            <div className="border-t border-slate-100 pt-4 space-y-2">
+            <div className="border-t border-slate-100 pt-3 sm:pt-4 space-y-2">
               <div className="rounded-xl border border-slate-200 bg-slate-50 overflow-hidden">
                 <button
                   type="button"
@@ -3395,29 +4097,29 @@ export default function App() {
                   onClick={() =>
                     setOpenEngineInfo((prev) => (prev === 'brain' ? null : 'brain'))
                   }
-                  className="w-full min-h-[48px] px-3.5 py-2.5 flex items-center justify-between gap-2 text-left hover:bg-slate-100/70 transition-colors"
+                  className="w-full min-h-[42px] sm:min-h-[46px] px-3 py-2 sm:px-3.5 sm:py-2.5 flex items-center justify-between gap-2 text-left hover:bg-slate-100/70 transition-colors"
                 >
                   <div className="min-w-0">
-                    <p className="text-xs font-semibold text-slate-900">JELOVE-US</p>
-                    <p className="text-[11px] text-slate-500">
-                      Cerveau (explications et corrections)
+                    <p className="text-xs font-semibold text-slate-900">Moteur texte</p>
+                    <p className="text-[10.5px] sm:text-[11px] text-slate-500 truncate">
+                      Analyse et corrections
                     </p>
                   </div>
-                  <div className="flex items-center gap-2 shrink-0">
-                    <span className="text-[11px] font-medium text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-md px-2 py-0.5">
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <span className="text-[10px] sm:text-[11px] font-medium text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-md px-1.5 sm:px-2 py-0.5 whitespace-nowrap">
                       {BRAIN_ENGINE_OPTIONS.find((o) => o.value === enginePrefs.brain)?.label ??
                         'Automatique'}
                     </span>
                     <ChevronDown
-                      className={`w-4 h-4 text-slate-400 transition-transform ${
+                      className={`w-3.5 h-3.5 sm:w-4 sm:h-4 text-slate-400 transition-transform ${
                         openEngineInfo === 'brain' ? 'rotate-180 text-slate-700' : ''
                       }`}
                     />
                   </div>
                 </button>
                 {openEngineInfo === 'brain' && (
-                  <div className="px-3.5 pb-3.5 pt-2.5 border-t border-slate-200/80 bg-white space-y-2">
-                    <div className="grid grid-cols-1 gap-1.5" role="radiogroup" aria-label="JELOVE-US Cerveau">
+                  <div className="px-2.5 pb-2.5 pt-2 sm:px-3.5 sm:pb-3.5 sm:pt-2.5 border-t border-slate-200/80 bg-white space-y-1.5">
+                    <div className="grid grid-cols-1 gap-1.5" role="radiogroup" aria-label="Moteur texte">
                       {BRAIN_ENGINE_OPTIONS.map((opt) => {
                         const selected = enginePrefs.brain === opt.value;
                         return (
@@ -3427,7 +4129,7 @@ export default function App() {
                             role="radio"
                             aria-checked={selected}
                             onClick={() => updateBrainEngine(opt.value)}
-                            className={`w-full min-h-[38px] px-3 py-1.5 rounded-lg border text-xs font-medium flex items-center justify-between transition-colors ${
+                            className={`w-full min-h-[34px] sm:min-h-[38px] px-2.5 sm:px-3 py-1 sm:py-1.5 rounded-lg border text-[11px] sm:text-xs font-medium flex items-center justify-between transition-colors ${
                               selected
                                 ? 'border-blue-600 bg-blue-50 text-blue-800 font-semibold'
                                 : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100'
@@ -3450,27 +4152,55 @@ export default function App() {
                   onClick={() =>
                     setOpenEngineInfo((prev) => (prev === 'voice' ? null : 'voice'))
                   }
-                  className="w-full min-h-[48px] px-3.5 py-2.5 flex items-center justify-between gap-2 text-left hover:bg-slate-100/70 transition-colors"
+                  className="w-full min-h-[42px] sm:min-h-[46px] px-3 py-2 sm:px-3.5 sm:py-2.5 flex items-center justify-between gap-2 text-left hover:bg-slate-100/70 transition-colors"
                 >
                   <div className="min-w-0">
-                    <p className="text-xs font-semibold text-slate-900">FED</p>
-                    <p className="text-[11px] text-slate-500">Voix (lecture audio)</p>
+                    <p className="text-xs font-semibold text-slate-900">Moteur vocal</p>
+                    <p className="text-[10.5px] sm:text-[11px] text-slate-500 truncate">
+                      Lecture audio
+                    </p>
                   </div>
-                  <div className="flex items-center gap-2 shrink-0">
-                    <span className="text-[11px] font-medium text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-md px-2 py-0.5">
-                      {VOICE_ENGINE_OPTIONS.find((o) => o.value === enginePrefs.voice)?.label ??
-                        'Automatique'}
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <span
+                      className={`text-[10px] sm:text-[11px] font-medium rounded-md px-1.5 sm:px-2 py-0.5 border whitespace-nowrap ${
+                        deepgramEnabled
+                          ? 'text-blue-700 bg-blue-50 border-blue-200'
+                          : 'text-emerald-700 bg-emerald-50 border-emerald-200'
+                      }`}
+                    >
+                      {deepgramEnabled
+                        ? 'Voix Pro'
+                        : VOICE_ENGINE_OPTIONS.find((o) => o.value === enginePrefs.voice)?.label ??
+                          'Automatique'}
                     </span>
                     <ChevronDown
-                      className={`w-4 h-4 text-slate-400 transition-transform ${
+                      className={`w-3.5 h-3.5 sm:w-4 sm:h-4 text-slate-400 transition-transform ${
                         openEngineInfo === 'voice' ? 'rotate-180 text-slate-700' : ''
                       }`}
                     />
                   </div>
                 </button>
                 {openEngineInfo === 'voice' && (
-                  <div className="px-3.5 pb-3.5 pt-2.5 border-t border-slate-200/80 bg-white space-y-2">
-                    <div className="grid grid-cols-1 gap-1.5" role="radiogroup" aria-label="FED Voix">
+                  <div className="px-2.5 pb-2.5 pt-2 sm:px-3.5 sm:pb-3.5 sm:pt-2.5 border-t border-slate-200/80 bg-white space-y-2">
+                    {deepgramEnabled && (
+                      <div className="rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-1.5 text-[10.5px] sm:text-[11px] text-blue-900 flex items-center justify-between gap-2">
+                        <span>
+                          Mode Pro actif : secours auto activé.
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setSettingsTab('deepgram')}
+                          className="shrink-0 font-semibold underline underline-offset-2 text-blue-800 hover:text-blue-950"
+                        >
+                          Gérer
+                        </button>
+                      </div>
+                    )}
+                    <div
+                      className={`grid grid-cols-1 gap-1.5 ${deepgramEnabled ? 'opacity-50 pointer-events-none' : ''}`}
+                      role="radiogroup"
+                      aria-label="Moteur vocal"
+                    >
                       {VOICE_ENGINE_OPTIONS.map((opt) => {
                         const selected = enginePrefs.voice === opt.value;
                         return (
@@ -3479,8 +4209,9 @@ export default function App() {
                             type="button"
                             role="radio"
                             aria-checked={selected}
+                            disabled={deepgramEnabled}
                             onClick={() => updateVoiceEngine(opt.value)}
-                            className={`w-full min-h-[38px] px-3 py-1.5 rounded-lg border text-xs font-medium flex items-center justify-between transition-colors ${
+                            className={`w-full min-h-[34px] sm:min-h-[38px] px-2.5 sm:px-3 py-1 sm:py-1.5 rounded-lg border text-[11px] sm:text-xs font-medium flex items-center justify-between transition-colors ${
                               selected
                                 ? 'border-blue-600 bg-blue-50 text-blue-800 font-semibold'
                                 : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100'
@@ -3846,10 +4577,10 @@ export default function App() {
                 onClick={() => {
                   const lines = [
                     `(a1) Upload (phone -> server): ${typeof practiceTimings.uploadMs === 'number' ? `${practiceTimings.uploadMs} ms${typeof practiceTimings.audioSizeKb === 'number' ? ` (${practiceTimings.audioSizeKb.toFixed(1)} KB)` : ''}` : '—'}`,
-                    `(a2) KALHALHA STT: ${typeof practiceTimings.groqWhisperMs === 'number' ? `${practiceTimings.groqWhisperMs} ms` : '—'}`,
+                    `(a2) Cerveau B STT: ${typeof practiceTimings.groqWhisperMs === 'number' ? `${practiceTimings.groqWhisperMs} ms` : '—'}`,
                     `(a3) Fallback: ${typeof practiceTimings.fallbackMs === 'number' ? `${practiceTimings.fallbackMs} ms` : '—'}`,
-                    `STT engine used: ${practiceTimings.sttEngineUsed === 'groq' ? 'KALHALHA' : practiceTimings.sttEngineUsed === 'gemini' ? 'ROOD' : practiceTimings.sttEngineUsed || '—'}${practiceTimings.sttFallbackReason ? ` (${practiceTimings.sttFallbackReason})` : ''}`,
-                    `(b) KALHALHA correction: ${typeof practiceTimings.correctionMs === 'number' ? `${practiceTimings.correctionMs} ms` : '—'}`,
+                    `STT engine used: ${practiceTimings.sttEngineUsed === 'groq' ? 'Cerveau B' : practiceTimings.sttEngineUsed === 'gemini' ? 'Cerveau A' : practiceTimings.sttEngineUsed || '—'}${practiceTimings.sttFallbackReason ? ` (${practiceTimings.sttFallbackReason})` : ''}`,
+                    `(b) Cerveau B correction: ${typeof practiceTimings.correctionMs === 'number' ? `${practiceTimings.correctionMs} ms` : '—'}`,
                     `(c) Voice first audio: ${typeof practiceTimings.firstAudioMs === 'number' ? `${practiceTimings.firstAudioMs} ms` : '—'}`,
                     `(d) Total until first audio plays: ${typeof practiceTimings.totalMs === 'number' ? `${practiceTimings.totalMs} ms` : '—'}`,
                   ].join('\n');
@@ -3910,7 +4641,7 @@ export default function App() {
                   : '...'}
               </p>
               <p>
-                (a2) KALHALHA STT:{' '}
+                (a2) Cerveau B STT:{' '}
                 {typeof practiceTimings.groqWhisperMs === 'number'
                   ? `${practiceTimings.groqWhisperMs} ms`
                   : '...'}
@@ -3924,13 +4655,13 @@ export default function App() {
               <p>
                 STT engine used:{' '}
                 {practiceTimings.sttEngineUsed === 'groq'
-                  ? 'KALHALHA'
+                  ? 'Cerveau B'
                   : practiceTimings.sttEngineUsed === 'gemini'
-                    ? 'ROOD'
+                    ? 'Cerveau A'
                     : practiceTimings.sttEngineUsed || '...'}
               </p>
               <p>
-                (b) KALHALHA correction:{' '}
+                (b) Cerveau B correction:{' '}
                 {typeof practiceTimings.correctionMs === 'number'
                   ? `${practiceTimings.correctionMs} ms`
                   : '...'}

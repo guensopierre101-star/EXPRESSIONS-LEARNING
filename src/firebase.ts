@@ -11,15 +11,16 @@ import {
   Timestamp,
   collection,
   deleteDoc,
+  deleteField,
   doc,
   getDoc,
   getDocFromServer,
   getDocs,
   getFirestore,
-  increment,
   limit,
   onSnapshot,
   query,
+  runTransaction,
   serverTimestamp,
   setDoc,
   updateDoc,
@@ -372,50 +373,53 @@ export async function loadCloudPracticeHistory(uid: string): Promise<PracticeHis
   }
 }
 
+function sanitizePracticeCount(value: unknown): number {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return 1;
+  return Math.max(1, Math.min(100000, Math.floor(num)));
+}
+
+const activeHistorySyncs = new Map<string, Promise<void>>();
+
 export async function recordCloudPractice(
   uid: string,
   expression: string,
   speaker: string
 ): Promise<void> {
+  if (!auth.currentUser || auth.currentUser.uid !== uid) return;
   const cleanExpr = expression.trim().replace(/\s+/g, ' ').slice(0, 240);
-  const cleanSpeaker = speaker.trim().slice(0, 64) || 'flux-haley-en';
+  const cleanSpeaker =
+    (typeof speaker === 'string' ? speaker.trim() : '').slice(0, 64) || 'flux-haley-en';
   if (!cleanExpr) return;
 
   const entryId = buildPracticeEntryId(cleanExpr);
   const docPath = `users/${uid}/practiceHistory/${entryId}`;
   const docRef = doc(db, 'users', uid, 'practiceHistory', entryId);
 
-  let exists = false;
   try {
-    const existingSnap = await getDoc(docRef);
-    exists = existingSnap.exists();
+    await runTransaction(db, async (tx) => {
+      const existingSnap = await tx.get(docRef);
+      if (existingSnap.exists()) {
+        const currentCount = sanitizePracticeCount(existingSnap.data().practiceCount);
+        const nextCount = Math.min(100000, currentCount + 1);
+        tx.update(docRef, {
+          speaker: cleanSpeaker,
+          practiceCount: nextCount,
+          lastPracticedAt: serverTimestamp(),
+        });
+      } else {
+        tx.set(docRef, {
+          ownerId: uid,
+          expression: cleanExpr,
+          speaker: cleanSpeaker,
+          practiceCount: 1,
+          createdAt: serverTimestamp(),
+          lastPracticedAt: serverTimestamp(),
+        });
+      }
+    });
   } catch (error) {
-    handleFirestoreError(error, OperationType.GET, docPath);
-  }
-
-  if (exists) {
-    try {
-      await updateDoc(docRef, {
-        speaker: cleanSpeaker,
-        practiceCount: increment(1),
-        lastPracticedAt: serverTimestamp(),
-      });
-    } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, docPath);
-    }
-  } else {
-    try {
-      await setDoc(docRef, {
-        ownerId: uid,
-        expression: cleanExpr,
-        speaker: cleanSpeaker,
-        practiceCount: 1,
-        createdAt: serverTimestamp(),
-        lastPracticedAt: serverTimestamp(),
-      });
-    } catch (error) {
-      handleFirestoreError(error, OperationType.CREATE, docPath);
-    }
+    handleFirestoreError(error, OperationType.WRITE, docPath);
   }
 }
 
@@ -424,45 +428,86 @@ export async function syncLocalHistoryToCloud(
   localItems: PracticeHistoryItem[]
 ): Promise<void> {
   if (localItems.length === 0) return;
-  const colPath = `users/${uid}/practiceHistory`;
-  let existingIds = new Set<string>();
-  try {
-    const q = query(collection(db, colPath), where('ownerId', '==', uid), limit(50));
-    const snap = await getDocs(q);
-    existingIds = new Set(snap.docs.map((d) => d.id));
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, colPath);
-  }
+  if (!auth.currentUser || auth.currentUser.uid !== uid) return;
 
-  const missing = localItems
-    .filter((item) => {
-      const id = buildPracticeEntryId(item.expression);
-      return !existingIds.has(id);
-    })
-    .slice(0, 20);
+  const inFlight = activeHistorySyncs.get(uid);
+  if (inFlight) return inFlight;
 
-  if (missing.length === 0) return;
+  const task = (async () => {
+    const colPath = `users/${uid}/practiceHistory`;
+    let existingIds = new Set<string>();
+    try {
+      const q = query(collection(db, colPath), where('ownerId', '==', uid), limit(50));
+      const snap = await getDocs(q);
+      existingIds = new Set(snap.docs.map((d) => d.id));
+    } catch (error) {
+      handleFirestoreError(error, OperationType.LIST, colPath);
+    }
 
-  try {
-    const batch = writeBatch(db);
-    for (const item of missing) {
+    const candidates = new Map<
+      string,
+      { cleanExpr: string; cleanSpeaker: string; count: number }
+    >();
+    for (const item of localItems) {
+      if (!item || typeof item.expression !== 'string') continue;
       const cleanExpr = item.expression.trim().replace(/\s+/g, ' ').slice(0, 240);
-      const cleanSpeaker = item.speaker.trim().slice(0, 64) || 'flux-haley-en';
       if (!cleanExpr) continue;
       const entryId = buildPracticeEntryId(cleanExpr);
-      const ref = doc(db, 'users', uid, 'practiceHistory', entryId);
-      batch.set(ref, {
-        ownerId: uid,
-        expression: cleanExpr,
-        speaker: cleanSpeaker,
-        practiceCount: Math.max(1, Math.min(100000, Math.floor(item.practiceCount || 1))),
-        createdAt: serverTimestamp(),
-        lastPracticedAt: serverTimestamp(),
-      });
+      if (existingIds.has(entryId)) continue;
+      const cleanSpeaker =
+        (typeof item.speaker === 'string' ? item.speaker.trim() : '').slice(0, 64) ||
+        'flux-haley-en';
+      const count = sanitizePracticeCount(item.practiceCount);
+      const prev = candidates.get(entryId);
+      if (prev) {
+        prev.count = Math.max(prev.count, count);
+        prev.cleanSpeaker = cleanSpeaker;
+      } else if (candidates.size < 20) {
+        candidates.set(entryId, { cleanExpr, cleanSpeaker, count });
+      }
     }
-    await batch.commit();
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, colPath);
+
+    if (candidates.size === 0) return;
+
+    for (const [entryId, entry] of candidates) {
+      const docPath = `${colPath}/${entryId}`;
+      const docRef = doc(db, 'users', uid, 'practiceHistory', entryId);
+      try {
+        await runTransaction(db, async (tx) => {
+          const existingSnap = await tx.get(docRef);
+          if (!existingSnap.exists()) {
+            tx.set(docRef, {
+              ownerId: uid,
+              expression: entry.cleanExpr,
+              speaker: entry.cleanSpeaker,
+              practiceCount: entry.count,
+              createdAt: serverTimestamp(),
+              lastPracticedAt: serverTimestamp(),
+            });
+            return;
+          }
+          const existingCount = sanitizePracticeCount(existingSnap.data().practiceCount);
+          if (entry.count > existingCount) {
+            tx.update(docRef, {
+              speaker: entry.cleanSpeaker,
+              practiceCount: entry.count,
+              lastPracticedAt: serverTimestamp(),
+            });
+          }
+        });
+      } catch (error) {
+        handleFirestoreError(error, OperationType.WRITE, docPath);
+      }
+    }
+  })();
+
+  activeHistorySyncs.set(uid, task);
+  try {
+    await task;
+  } finally {
+    if (activeHistorySyncs.get(uid) === task) {
+      activeHistorySyncs.delete(uid);
+    }
   }
 }
 
@@ -513,7 +558,24 @@ export async function saveUserApiKeys(uid: string, keys: UserApiKeys): Promise<v
   };
   for (const service of API_KEY_SERVICES) {
     const value = (keys[service] || '').trim();
-    if (value) payload[service] = value.slice(0, 400);
+    payload[service] = value ? value.slice(0, 400) : deleteField();
   }
-  await setDoc(doc(db, 'users', uid, 'settings', 'apiKeys'), payload);
+  await setDoc(doc(db, 'users', uid, 'settings', 'apiKeys'), payload, { merge: true });
+}
+
+export async function loadDeepgramApiKey(uid: string): Promise<string> {
+  const snap = await getDoc(doc(db, 'users', uid, 'settings', 'apiKeys'));
+  if (!snap.exists()) return '';
+  const value = (snap.data() as Record<string, unknown>).deepgram;
+  return typeof value === 'string' && value.trim() ? value.trim() : '';
+}
+
+export async function saveDeepgramApiKey(uid: string, key: string): Promise<void> {
+  const trimmed = key.trim();
+  const payload: Record<string, unknown> = {
+    ownerId: uid,
+    updatedAt: serverTimestamp(),
+    deepgram: trimmed ? trimmed.slice(0, 400) : deleteField(),
+  };
+  await setDoc(doc(db, 'users', uid, 'settings', 'apiKeys'), payload, { merge: true });
 }

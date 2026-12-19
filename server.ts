@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -17,13 +18,18 @@ import {
   stripBracketedTags,
 } from './coachSpeechUtils.ts';
 import type { CoachVoiceSpeaker } from './coachSpeechUtils.ts';
+import { synthesizeWithDeepgramTts } from './deepgramTts.ts';
 import { KOKORO_PAUSED, synthesizeWithKokoroTts } from './kokoroTts.ts';
 import {
   ALLOW_SERVER_KEYS,
   brainAllows,
+  getDeepgramKey,
   getPreferredBrain,
+  getPreferredDeepgramVoice,
   getPreferredVoice,
   getRequestKey,
+  getUserScopeHint,
+  isDeepgramEnabled,
   sanitizeUserKey,
   withUserKeys,
 } from './userKeys.ts';
@@ -41,7 +47,7 @@ const GEMINI_TRANSCRIBE_MODELS = [
   'gemini-4-hydrogen',
 ] as const;
 
-type CoachVoiceEngine = 'edge-neural' | 'kokoro';
+type CoachVoiceEngine = 'deepgram' | 'edge-neural' | 'kokoro';
 
 interface CoachSentenceItem {
   text: string;
@@ -66,13 +72,39 @@ interface CachedTtsPayload {
   engine: CoachVoiceEngine;
 }
 
-const MAX_COACH_CACHE = 80;
-const MAX_TTS_CACHE = 240;
+const MAX_COACH_CACHE = 120;
+const MAX_TTS_CACHE = 320;
+const MAX_MODEL_STATE_ENTRIES = 600;
+const MAX_WARMUP_ENTRIES = 200;
+const MAX_KOKORO_STATES = 200;
 const coachAudioCache = new Map<string, CachedCoachPayload>();
 const coachScriptCache = new Map<string, string>();
 const inFlightCoachScripts = new Map<string, Promise<string>>();
 const ttsAudioCache = new Map<string, CachedTtsPayload>();
 const inFlightTtsRequests = new Map<string, Promise<CachedTtsPayload>>();
+
+function hashSecret(value: string): string {
+  return createHash('sha256').update(value).digest('hex').slice(0, 16);
+}
+
+function getProviderKeyHash(provider: 'groq' | 'gemini'): string {
+  const key = provider === 'groq' ? getGroqApiKey() : getGeminiApiKey();
+  return key ? hashSecret(`${provider}:${key}`) : `${provider}:none`;
+}
+
+function getUserBucketHash(): string {
+  const scopeHint = getUserScopeHint() || 'anon';
+  const groqKey = getGroqApiKey() || 'none';
+  const geminiKey = getGeminiApiKey() || 'none';
+  const dgKey = isDeepgramEnabled() ? getDeepgramKey() || 'none' : 'off';
+  return hashSecret(`u:${scopeHint}::g:${groqKey}::m:${geminiKey}::d:${dgKey}`);
+}
+
+function getLlmBucketHash(): string {
+  const groqKey = getGroqApiKey() || 'none';
+  const geminiKey = getGeminiApiKey() || 'none';
+  return hashSecret(`g:${groqKey}::m:${geminiKey}`);
+}
 
 function getGroqApiKey(): string | null {
   const ownKey = getRequestKey('groq');
@@ -110,14 +142,20 @@ function getGeminiApiKey(): string | null {
 }
 
 type GeminiClients = { ai: GoogleGenAI; audioAi: GoogleGenAI };
-const MAX_GEMINI_CLIENTS = 40;
+const MAX_GEMINI_CLIENTS = 120;
 const geminiClientsByKey = new Map<string, GeminiClients>();
 
 function getGeminiClients(): GeminiClients | null {
   const apiKey = getGeminiApiKey();
   if (!apiKey) return null;
-  const existing = geminiClientsByKey.get(apiKey);
-  if (existing) return existing;
+  const cacheKey = hashSecret(`gemini-client:${apiKey}`);
+  const existing = geminiClientsByKey.get(cacheKey);
+  if (existing) {
+    // Refresh LRU order so active users keep warm connections
+    geminiClientsByKey.delete(cacheKey);
+    geminiClientsByKey.set(cacheKey, existing);
+    return existing;
+  }
   const ai = new GoogleGenAI({
     apiKey,
     httpOptions: {
@@ -136,7 +174,7 @@ function getGeminiClients(): GeminiClients | null {
     if (oldest !== undefined) geminiClientsByKey.delete(oldest);
   }
   const clients = { ai, audioAi };
-  geminiClientsByKey.set(apiKey, clients);
+  geminiClientsByKey.set(cacheKey, clients);
   return clients;
 }
 
@@ -155,8 +193,8 @@ function withGeminiTimeout<T>(promise: Promise<T>, timeoutMs: number, label: str
 }
 
 const BRAIN_LABELS: Record<string, string> = {
-  groq: 'KALHALHA',
-  gemini: 'ROOD',
+  groq: 'Cerveau B',
+  gemini: 'Cerveau A',
 };
 
 /** Message clair quand l'utilisateur a choisi un moteur précis qui ne répond pas ou n'a pas de clé. */
@@ -167,30 +205,55 @@ function manualBrainHint(): string | null {
 }
 
 const KOKORO_FAST_THRESHOLD_MS = 8000;
-let kokoroFastAndReady = !KOKORO_PAUSED;
-let kokoroCooldownUntil = 0;
-let lastKokoroProbeAt = 0;
+interface KokoroUserState {
+  fastAndReady: boolean;
+  cooldownUntil: number;
+  lastProbeAt: number;
+}
+const kokoroStateByUser = new Map<string, KokoroUserState>();
+
+function getKokoroState(): KokoroUserState {
+  const bucket = getUserBucketHash();
+  let state = kokoroStateByUser.get(bucket);
+  if (!state) {
+    state = {
+      fastAndReady: !KOKORO_PAUSED,
+      cooldownUntil: 0,
+      lastProbeAt: 0,
+    };
+    storeInBoundedMap(kokoroStateByUser, MAX_KOKORO_STATES, bucket, state);
+  }
+  return state;
+}
 
 function markKokoroResult(ok: boolean, elapsedMs: number, maxFastMs = KOKORO_FAST_THRESHOLD_MS): void {
+  const state = getKokoroState();
   if (ok) {
-    kokoroFastAndReady = elapsedMs <= maxFastMs;
-    kokoroCooldownUntil = 0;
+    state.fastAndReady = elapsedMs <= maxFastMs;
+    state.cooldownUntil = 0;
   } else {
-    kokoroFastAndReady = false;
-    kokoroCooldownUntil = Date.now() + 30000;
+    state.fastAndReady = false;
+    state.cooldownUntil = Date.now() + 30000;
   }
 }
 
+function getFreeVoiceOrder(): CoachVoiceEngine[] {
+  if (KOKORO_PAUSED) {
+    return ['edge-neural'];
+  }
+  if (getKokoroState().cooldownUntil <= Date.now()) {
+    return ['kokoro', 'edge-neural'];
+  }
+  return ['edge-neural', 'kokoro'];
+}
+
 function getVoiceOrder(): CoachVoiceEngine[] {
+  if (isDeepgramEnabled()) {
+    return ['deepgram', ...getFreeVoiceOrder()];
+  }
   const pref = getPreferredVoice();
   if (pref === 'auto') {
-    if (KOKORO_PAUSED) {
-      return ['edge-neural'];
-    }
-    if (kokoroCooldownUntil <= Date.now()) {
-      return ['kokoro', 'edge-neural'];
-    }
-    return ['edge-neural', 'kokoro'];
+    return getFreeVoiceOrder();
   }
   return [pref];
 }
@@ -225,18 +288,28 @@ const modelCooldownMap = new Map<string, number>();
 const modelLatencyMap = new Map<string, number>();
 const lastBrainWarmupByKeys = new Map<string, number>();
 
+function getScopedModelKey(provider: 'groq' | 'gemini', model: string): string {
+  return `${provider}:${getProviderKeyHash(provider)}:${model}`;
+}
+
+function isModelHealthy(provider: 'groq' | 'gemini', model: string, now = Date.now()): boolean {
+  const key = getScopedModelKey(provider, model);
+  return (modelCooldownMap.get(key) ?? 0) <= now;
+}
+
 function markModelBusy(provider: 'groq' | 'gemini', model: string, err: unknown): void {
   if (!isServerBusyError(err)) return;
   const durationMs = isRateLimitError(err) ? 60000 : 45000;
-  modelCooldownMap.set(`${provider}:${model}`, Date.now() + durationMs);
-  modelLatencyMap.delete(`${provider}:${model}`);
+  const key = getScopedModelKey(provider, model);
+  storeInBoundedMap(modelCooldownMap, MAX_MODEL_STATE_ENTRIES, key, Date.now() + durationMs);
+  modelLatencyMap.delete(key);
 }
 
 function markModelHealthy(provider: 'groq' | 'gemini', model: string, latencyMs?: number): void {
-  const key = `${provider}:${model}`;
+  const key = getScopedModelKey(provider, model);
   modelCooldownMap.delete(key);
   if (typeof latencyMs === 'number' && Number.isFinite(latencyMs)) {
-    modelLatencyMap.set(key, latencyMs);
+    storeInBoundedMap(modelLatencyMap, MAX_MODEL_STATE_ENTRIES, key, latencyMs);
   }
 }
 
@@ -248,7 +321,7 @@ function orderModelsByHealth<T extends string>(
   const ready: Array<{ model: T; idx: number; latency: number }> = [];
   const cooling: Array<{ model: T; until: number }> = [];
   models.forEach((model, idx) => {
-    const key = `${provider}:${model}`;
+    const key = getScopedModelKey(provider, model);
     const until = modelCooldownMap.get(key) ?? 0;
     if (until <= now) {
       if (until > 0) modelCooldownMap.delete(key);
@@ -271,7 +344,138 @@ function orderModelsByHealth<T extends string>(
 
 function hasHealthyModel(provider: 'groq' | 'gemini', models: readonly string[]): boolean {
   const now = Date.now();
-  return models.some((model) => (modelCooldownMap.get(`${provider}:${model}`) ?? 0) <= now);
+  return models.some((model) => isModelHealthy(provider, model, now));
+}
+
+function getBestHealthyLatency(provider: 'groq' | 'gemini', models: readonly string[]): number {
+  const now = Date.now();
+  let best = Number.POSITIVE_INFINITY;
+  for (const model of models) {
+    const key = getScopedModelKey(provider, model);
+    if ((modelCooldownMap.get(key) ?? 0) <= now) {
+      const lat = modelLatencyMap.get(key);
+      if (typeof lat === 'number' && Number.isFinite(lat) && lat < best) {
+        best = lat;
+      }
+    }
+  }
+  return best;
+}
+
+/**
+ * Lance le fournisseur principal immédiatement. En mode auto, si le principal
+ * échoue vite ou tarde plus de `hedgeDelayMs`, le secondaire démarre en parallèle
+ * et la première réponse valide gagne immédiatement (l'autre est annulée).
+ */
+async function runHedgedProviders(
+  primary: (signal: AbortSignal) => Promise<string | null>,
+  secondary: (signal: AbortSignal) => Promise<string | null>,
+  hedgeDelayMs: number
+): Promise<string | null> {
+  const primaryCtrl = new AbortController();
+  const secondaryCtrl = new AbortController();
+
+  return new Promise<string | null>((resolve) => {
+    let settled = false;
+    let secondaryStarted = false;
+    let primaryDone = false;
+    let secondaryDone = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const clearTimer = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    };
+
+    const finish = (value: string | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimer();
+      if (value) {
+        primaryCtrl.abort();
+        secondaryCtrl.abort();
+      }
+      resolve(value);
+    };
+
+    const startSecondary = () => {
+      if (secondaryStarted || settled) return;
+      secondaryStarted = true;
+      clearTimer();
+      Promise.resolve()
+        .then(() => secondary(secondaryCtrl.signal))
+        .then((res) => {
+          secondaryDone = true;
+          if (res) {
+            finish(res);
+          } else if (primaryDone) {
+            finish(null);
+          }
+        })
+        .catch(() => {
+          secondaryDone = true;
+          if (primaryDone) {
+            finish(null);
+          }
+        });
+    };
+
+    timer = setTimeout(() => {
+      startSecondary();
+    }, hedgeDelayMs);
+
+    Promise.resolve()
+      .then(() => primary(primaryCtrl.signal))
+      .then((res) => {
+        primaryDone = true;
+        if (res) {
+          finish(res);
+        } else if (!secondaryStarted) {
+          startSecondary();
+        } else if (secondaryDone) {
+          finish(null);
+        }
+      })
+      .catch(() => {
+        primaryDone = true;
+        if (!secondaryStarted) {
+          startSecondary();
+        } else if (secondaryDone) {
+          finish(null);
+        }
+      });
+  });
+}
+
+function createTimedAbort(timeoutMs: number, outerSignal?: AbortSignal): {
+  signal: AbortSignal;
+  cleanup: () => void;
+} {
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    controller.abort(new DOMException(`Timeout after ${timeoutMs}ms`, 'TimeoutError'));
+  }, timeoutMs);
+  const onOuterAbort = () => {
+    controller.abort(outerSignal?.reason);
+  };
+  if (outerSignal) {
+    if (outerSignal.aborted) {
+      controller.abort(outerSignal.reason);
+    } else {
+      outerSignal.addEventListener('abort', onOuterAbort, { once: true });
+    }
+  }
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      clearTimeout(timer);
+      if (outerSignal) {
+        outerSignal.removeEventListener('abort', onOuterAbort);
+      }
+    },
+  };
 }
 
 function sanitizeText(input: unknown, maxLen: number): string {
@@ -550,24 +754,27 @@ const GROQ_FAST_CHAT_MODELS = [
 
 async function generateOralCoachScriptWithGemini(
   expression: string,
-  timeoutMs = 32000
+  timeoutMs = 20000,
+  outerSignal?: AbortSignal
 ): Promise<string> {
   const clients = getGeminiClients();
   if (!clients) {
-    throw new Error('Clé ROOD indisponible pour la bascule de secours.');
+    throw new Error('Clé Cerveau A indisponible pour la bascule de secours.');
   }
 
   const deadlineMs = Date.now() + timeoutMs;
   let lastErr: unknown = null;
 
   for (const model of orderModelsByHealth('gemini', GEMINI_TEXT_MODELS)) {
+    if (outerSignal?.aborted) break;
     const remaining = deadlineMs - Date.now();
-    if (remaining < 5000) break;
+    if (remaining < 3500) break;
 
     const perModelTimeoutMs =
       model === 'gemini-3.5-flash-lite'
-        ? Math.min(remaining, 24000)
-        : Math.min(remaining, 15000);
+        ? Math.min(remaining, 12000)
+        : Math.min(remaining, 10000);
+    const t0 = Date.now();
 
     try {
       const interaction = await withGeminiTimeout(
@@ -581,21 +788,22 @@ async function generateOralCoachScriptWithGemini(
           store: false,
         }),
         perModelTimeoutMs,
-        `ROOD (${model})`
+        `Cerveau A (${model})`
       );
 
       const rawContent = interaction.output_text;
       if (!rawContent) {
-        throw new Error('Réponse vide de ROOD.');
+        throw new Error('Réponse vide de Cerveau A.');
       }
       const script = normalizeCoachScript(rawContent);
       if (script.length < 30) {
-        throw new Error('Script vocal ROOD trop court.');
+        throw new Error('Script vocal Cerveau A trop court.');
       }
-      markModelHealthy('gemini', model);
+      markModelHealthy('gemini', model, Date.now() - t0);
       return script;
     } catch (err) {
       lastErr = err;
+      if (outerSignal?.aborted) break;
       markModelBusy('gemini', model, err);
       const msg = err instanceof Error ? err.message : String(err);
       if (/(?:401|403|api[_ ]?key|permission)/i.test(msg)) {
@@ -606,7 +814,7 @@ async function generateOralCoachScriptWithGemini(
 
   throw lastErr instanceof Error && lastErr.message.trim()
     ? lastErr
-    : new Error('ROOD indisponible pour le moment.');
+    : new Error('Cerveau A indisponible pour le moment.');
 }
 
 async function generateOralCoachScript(
@@ -614,17 +822,20 @@ async function generateOralCoachScript(
   expression: string
 ): Promise<string> {
   const errors: string[] = [];
-  const deadlineMs = Date.now() + 48000;
+  const deadlineMs = Date.now() + 28000;
   const userPrompt = `Item to explain: ${expression}\nIf this spelling is ALREADY valid English, start directly with "Vocabulary Word: ...:" or "Expression: ...:" (do NOT say "I think you meant..."). Only if there is an actual misspelling, say one short sentence fixing it and immediately teach the corrected word or expression itself. End the opening "Expression: <target>:" or "Vocabulary Word: <target>:" with a colon (:) instead of a period for a longer pause, and use plenty of gentle commas (,) inside sentences for calm pauses and breaths. Match "Use this word, when..." or "Use this expression, when..." in "When to Use It".`;
 
-  const runGroqCoach = async (): Promise<string | null> => {
+  const runGroqCoach = async (outerSignal?: AbortSignal): Promise<string | null> => {
     if (!groqApiKey || !brainAllows('groq')) return null;
 
     const modelsToTry = orderModelsByHealth('groq', GROQ_FAST_CHAT_MODELS);
     for (const model of modelsToTry.slice(0, 4)) {
+      if (outerSignal?.aborted) return null;
       const remaining = deadlineMs - Date.now();
       if (remaining < 1500) break;
 
+      const t0 = Date.now();
+      const timed = createTimedAbort(Math.min(remaining, 6000), outerSignal);
       try {
         const requestBody: Record<string, unknown> = {
           model,
@@ -650,20 +861,20 @@ async function generateOralCoachScript(
             'Content-Type': 'application/json',
           },
           body: JSON.stringify(requestBody),
-          signal: AbortSignal.timeout(Math.min(remaining, 10000)),
+          signal: timed.signal,
         });
 
         if (!response.ok) {
           const errBody = await response.text().catch(() => '');
           if (response.status === 401) {
             throw new Error(
-              'Votre clé KALHALHA est invalide ou expirée. Vérifiez-la dans « Mes clés API ».'
+              'Votre clé Cerveau B est invalide ou expirée. Vérifiez-la dans « Mes clés API ».'
             );
           }
           if (response.status === 429) {
-            throw new Error(`KALHALHA (429): ${errBody.slice(0, 160)}`);
+            throw new Error(`Cerveau B (429): ${errBody.slice(0, 160)}`);
           }
-          throw new Error(`KALHALHA (${response.status}): ${errBody.slice(0, 160)}`);
+          throw new Error(`Cerveau B (${response.status}): ${errBody.slice(0, 160)}`);
         }
 
         const payload = (await response.json()) as {
@@ -671,37 +882,42 @@ async function generateOralCoachScript(
         };
         const rawContent = payload.choices?.[0]?.message?.content;
         if (!rawContent) {
-          throw new Error('Réponse vide du modèle KALHALHA.');
+          throw new Error('Réponse vide du modèle Cerveau B.');
         }
 
         const script = normalizeCoachScript(rawContent);
         if (script.length >= 30) {
-          markModelHealthy('groq', model);
+          markModelHealthy('groq', model, Date.now() - t0);
           return script;
         }
         throw new Error('Script vocal généré trop court.');
       } catch (err) {
+        if (outerSignal?.aborted) return null;
         markModelBusy('groq', model, err);
         const msg = err instanceof Error ? err.message : String(err);
         errors.push(`${model}: ${msg}`);
-        if (msg.includes('clé KALHALHA est invalide')) {
+        if (msg.includes('clé Cerveau B est invalide')) {
           break;
         }
+      } finally {
+        timed.cleanup();
       }
     }
     return null;
   };
 
-  const runGeminiCoach = async (): Promise<string | null> => {
-    if (!brainAllows('gemini') || !getGeminiClients()) return null;
+  const runGeminiCoach = async (outerSignal?: AbortSignal): Promise<string | null> => {
+    if (!brainAllows('gemini') || !getGeminiClients() || outerSignal?.aborted) return null;
     const remaining = deadlineMs - Date.now();
-    if (remaining < 5000) return null;
+    if (remaining < 3500) return null;
     try {
       return await generateOralCoachScriptWithGemini(
         expression,
-        Math.min(32000, remaining)
+        Math.min(20000, remaining),
+        outerSignal
       );
     } catch (geminiErr) {
+      if (outerSignal?.aborted) return null;
       const geminiMsg =
         geminiErr instanceof Error && geminiErr.message.trim()
           ? geminiErr.message
@@ -711,27 +927,32 @@ async function generateOralCoachScript(
     }
   };
 
+  const pref = getPreferredBrain();
+  const hasGroq = Boolean(groqApiKey) && brainAllows('groq');
+  const hasGemini = Boolean(getGeminiClients()) && brainAllows('gemini');
+
+  const groqHealthy = hasGroq && hasHealthyModel('groq', GROQ_FAST_CHAT_MODELS);
+  const geminiHealthy = hasGemini && hasHealthyModel('gemini', GEMINI_TEXT_MODELS);
   const preferGeminiFirst =
-    getPreferredBrain() === 'gemini' ||
-    (getPreferredBrain() === 'auto' &&
-      !hasHealthyModel('groq', GROQ_FAST_CHAT_MODELS) &&
-      Boolean(getGeminiClients()) &&
-      hasHealthyModel('gemini', GEMINI_TEXT_MODELS));
+    pref === 'gemini' ||
+    (pref === 'auto' &&
+      hasGemini &&
+      (!hasGroq ||
+        (!groqHealthy && geminiHealthy) ||
+        (groqHealthy &&
+          geminiHealthy &&
+          getBestHealthyLatency('gemini', GEMINI_TEXT_MODELS) <
+            getBestHealthyLatency('groq', GROQ_FAST_CHAT_MODELS))));
+
   const firstStep = preferGeminiFirst ? runGeminiCoach : runGroqCoach;
   const secondStep = preferGeminiFirst ? runGroqCoach : runGeminiCoach;
 
-  const firstResult = await firstStep();
-  if (firstResult) return firstResult;
+  const result =
+    pref === 'auto' && hasGroq && hasGemini
+      ? await runHedgedProviders(firstStep, secondStep, 2500)
+      : (await firstStep()) || (await secondStep());
 
-  if (errors.length > 0 && getPreferredBrain() === 'auto') {
-    console.warn(
-      '[LLM] Moteur principal indisponible/saturé, bascule vers le secours:',
-      errors.join(' | ')
-    );
-  }
-
-  const secondResult = await secondStep();
-  if (secondResult) return secondResult;
+  if (result) return result;
 
   console.error('[LLM] Échec sur tous les fournisseurs:', errors.join(' | '));
   throw new Error(formatBusyErrorMessage(errors, 'Impossible de générer l’explication vocale.'));
@@ -919,12 +1140,12 @@ async function transcribeSpeechWithGroq(
       const errBody = await response.text().catch(() => '');
       if (response.status === 401) {
         throw new GroqWhisperError(
-          'Votre clé KALHALHA est invalide ou expirée. Vérifiez-la dans « Mes clés API ».',
+          'Votre clé Cerveau B est invalide ou expirée. Vérifiez-la dans « Mes clés API ».',
           { status: 401 }
         );
       }
       throw new GroqWhisperError(
-        `KALHALHA STT HTTP ${response.status}: ${errBody.slice(0, 200) || response.statusText}`,
+        `Cerveau B STT HTTP ${response.status}: ${errBody.slice(0, 200) || response.statusText}`,
         { status: response.status }
       );
     }
@@ -942,7 +1163,7 @@ async function transcribeSpeechWithGroq(
       err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
     const errMsg = err instanceof Error ? err.message : String(err);
     throw new GroqWhisperError(
-      isTimeout ? 'KALHALHA STT timeout after 8000ms' : errMsg,
+      isTimeout ? 'Cerveau B STT timeout after 8000ms' : errMsg,
       { isTimeout }
     );
   }
@@ -1021,7 +1242,7 @@ async function transcribeSpeechWithGemini(
 ): Promise<string> {
   const clients = getGeminiClients();
   if (!clients) {
-    throw new Error('Clé ROOD indisponible pour la transcription de secours.');
+    throw new Error('Clé Cerveau A indisponible pour la transcription de secours.');
   }
 
   const safeType = detectAudioMimeType(audioBuffer, mimeType);
@@ -1056,7 +1277,7 @@ async function transcribeSpeechWithGemini(
           store: false,
         }),
         Math.min(remaining, 20000),
-        `Transcription ROOD (${model})`
+        `Transcription Cerveau A (${model})`
       );
 
       markModelHealthy('gemini', model);
@@ -1081,7 +1302,7 @@ async function transcribeSpeechWithGemini(
 
   throw lastErr instanceof Error && lastErr.message.trim()
     ? lastErr
-    : new Error('Transcription ROOD indisponible.');
+    : new Error('Transcription Cerveau A indisponible.');
 }
 
 class SttServiceError extends Error {
@@ -1203,24 +1424,27 @@ async function transcribeLearnerSpeech(
 async function generateSpeakingCorrectionScriptWithGemini(
   expression: string,
   spokenText: string,
-  timeoutMs = 28000
+  timeoutMs = 12000,
+  outerSignal?: AbortSignal
 ): Promise<string> {
   const clients = getGeminiClients();
   if (!clients) {
-    throw new Error('Clé ROOD indisponible pour la correction de secours.');
+    throw new Error('Clé Cerveau A indisponible pour la correction de secours.');
   }
 
   const deadlineMs = Date.now() + timeoutMs;
   let lastErr: unknown = null;
 
   for (const model of orderModelsByHealth('gemini', GEMINI_TEXT_MODELS)) {
+    if (outerSignal?.aborted) break;
     const remaining = deadlineMs - Date.now();
-    if (remaining < 5000) break;
+    if (remaining < 3000) break;
 
     const perModelTimeoutMs =
       model === 'gemini-3.5-flash-lite'
-        ? Math.min(remaining, 20000)
-        : Math.min(remaining, 14000);
+        ? Math.min(remaining, 9000)
+        : Math.min(remaining, 7500);
+    const t0 = Date.now();
 
     try {
       const interaction = await withGeminiTimeout(
@@ -1234,21 +1458,22 @@ async function generateSpeakingCorrectionScriptWithGemini(
           store: false,
         }),
         perModelTimeoutMs,
-        `Correction ROOD (${model})`
+        `Correction Cerveau A (${model})`
       );
 
       const rawContent = interaction.output_text;
       if (!rawContent) {
-        throw new Error('Réponse vide de ROOD.');
+        throw new Error('Réponse vide de Cerveau A.');
       }
       const script = normalizeCoachScript(rawContent);
       if (script.length < 15) {
-        throw new Error('Correction vocale ROOD trop courte.');
+        throw new Error('Correction vocale Cerveau A trop courte.');
       }
-      markModelHealthy('gemini', model);
+      markModelHealthy('gemini', model, Date.now() - t0);
       return script;
     } catch (err) {
       lastErr = err;
+      if (outerSignal?.aborted) break;
       markModelBusy('gemini', model, err);
       const msg = err instanceof Error ? err.message : String(err);
       if (/(?:401|403|api[_ ]?key|permission)/i.test(msg)) {
@@ -1259,7 +1484,7 @@ async function generateSpeakingCorrectionScriptWithGemini(
 
   throw lastErr instanceof Error && lastErr.message.trim()
     ? lastErr
-    : new Error('Correction ROOD indisponible.');
+    : new Error('Correction Cerveau A indisponible.');
 }
 
 async function generateSpeakingCorrectionScript(
@@ -1268,12 +1493,19 @@ async function generateSpeakingCorrectionScript(
   spokenText: string
 ): Promise<string> {
   const errors: string[] = [];
+  const deadlineMs = Date.now() + 18000;
   const userPrompt = `Target: ${expression}\nLearner said: "${spokenText}"\nGive a short 4-sentence correction (about 45 words total). Sentence 1 must be under 12 words and must not repeat their full sentence.`;
 
-  const runGroqCorrection = async (): Promise<string | null> => {
+  const runGroqCorrection = async (outerSignal?: AbortSignal): Promise<string | null> => {
     if (!groqApiKey || !brainAllows('groq')) return null;
 
     for (const model of orderModelsByHealth('groq', GROQ_FAST_CHAT_MODELS)) {
+      if (outerSignal?.aborted) return null;
+      const remaining = deadlineMs - Date.now();
+      if (remaining < 1200) break;
+
+      const t0 = Date.now();
+      const timed = createTimedAbort(Math.min(remaining, 5500), outerSignal);
       try {
         const requestBody: Record<string, unknown> = {
           model,
@@ -1299,17 +1531,17 @@ async function generateSpeakingCorrectionScript(
             'Content-Type': 'application/json',
           },
           body: JSON.stringify(requestBody),
-          signal: AbortSignal.timeout(20000),
+          signal: timed.signal,
         });
 
         if (!response.ok) {
           const errBody = await response.text().catch(() => '');
           if (response.status === 401) {
             throw new Error(
-              'Votre clé KALHALHA est invalide ou expirée. Vérifiez-la dans « Mes clés API ».'
+              'Votre clé Cerveau B est invalide ou expirée. Vérifiez-la dans « Mes clés API ».'
             );
           }
-          throw new Error(`KALHALHA (${response.status}): ${errBody.slice(0, 160)}`);
+          throw new Error(`Cerveau B (${response.status}): ${errBody.slice(0, 160)}`);
         }
 
         const payload = (await response.json()) as {
@@ -1317,57 +1549,76 @@ async function generateSpeakingCorrectionScript(
         };
         const rawContent = payload.choices?.[0]?.message?.content;
         if (!rawContent) {
-          throw new Error('Réponse vide du modèle KALHALHA.');
+          throw new Error('Réponse vide du modèle Cerveau B.');
         }
 
         const script = normalizeCoachScript(rawContent);
         if (script.length >= 15) {
-          markModelHealthy('groq', model);
+          markModelHealthy('groq', model, Date.now() - t0);
           return script;
         }
         throw new Error('Correction vocale générée trop courte.');
       } catch (err) {
+        if (outerSignal?.aborted) return null;
         markModelBusy('groq', model, err);
         const msg = err instanceof Error ? err.message : String(err);
         errors.push(`${model}: ${msg}`);
-        if (msg.includes('clé KALHALHA est invalide')) {
+        if (msg.includes('clé Cerveau B est invalide')) {
           break;
         }
+      } finally {
+        timed.cleanup();
       }
     }
     return null;
   };
 
-  const runGeminiCorrection = async (): Promise<string | null> => {
-    if (!brainAllows('gemini') || !getGeminiClients()) return null;
+  const runGeminiCorrection = async (outerSignal?: AbortSignal): Promise<string | null> => {
+    if (!brainAllows('gemini') || !getGeminiClients() || outerSignal?.aborted) return null;
+    const remaining = deadlineMs - Date.now();
+    if (remaining < 3000) return null;
     try {
-      return await generateSpeakingCorrectionScriptWithGemini(expression, spokenText);
+      return await generateSpeakingCorrectionScriptWithGemini(
+        expression,
+        spokenText,
+        Math.min(12000, remaining),
+        outerSignal
+      );
     } catch (geminiErr) {
+      if (outerSignal?.aborted) return null;
       const geminiMsg = geminiErr instanceof Error ? geminiErr.message : String(geminiErr);
       errors.push(geminiMsg);
       return null;
     }
   };
 
-  // Pour la correction orale rapide : Groq d'abord par défaut, Gemini en secours (ou inversement si Groq est en pause).
+  const pref = getPreferredBrain();
+  const hasGroq = Boolean(groqApiKey) && brainAllows('groq');
+  const hasGemini = Boolean(getGeminiClients()) && brainAllows('gemini');
+
+  // Pour la correction orale rapide : le plus rapide d'abord, puis bascule en parallèle après 1.5s.
+  const groqHealthy = hasGroq && hasHealthyModel('groq', GROQ_FAST_CHAT_MODELS);
+  const geminiHealthy = hasGemini && hasHealthyModel('gemini', GEMINI_TEXT_MODELS);
   const preferGeminiFirst =
-    getPreferredBrain() === 'gemini' ||
-    (getPreferredBrain() === 'auto' &&
-      !hasHealthyModel('groq', GROQ_FAST_CHAT_MODELS) &&
-      Boolean(getGeminiClients()) &&
-      hasHealthyModel('gemini', GEMINI_TEXT_MODELS));
+    pref === 'gemini' ||
+    (pref === 'auto' &&
+      hasGemini &&
+      (!hasGroq ||
+        (!groqHealthy && geminiHealthy) ||
+        (groqHealthy &&
+          geminiHealthy &&
+          getBestHealthyLatency('gemini', GEMINI_TEXT_MODELS) <
+            getBestHealthyLatency('groq', GROQ_FAST_CHAT_MODELS))));
+
   const firstStep = preferGeminiFirst ? runGeminiCorrection : runGroqCorrection;
   const secondStep = preferGeminiFirst ? runGroqCorrection : runGeminiCorrection;
 
-  const firstResult = await firstStep();
-  if (firstResult) return firstResult;
+  const result =
+    pref === 'auto' && hasGroq && hasGemini
+      ? await runHedgedProviders(firstStep, secondStep, 1500)
+      : (await firstStep()) || (await secondStep());
 
-  if (errors.length > 0 && getPreferredBrain() === 'auto') {
-    console.warn('[LLM] Correction rapide indisponible, bascule vers le moteur de secours:', errors.join(' | '));
-  }
-
-  const secondResult = await secondStep();
-  if (secondResult) return secondResult;
+  if (result) return result;
 
   console.error('[LLM] Échec sur correction orale:', errors.join(' | '));
   throw new Error(formatBusyErrorMessage(errors, 'Impossible de générer la correction du coach.'));
@@ -1431,35 +1682,34 @@ async function startServer() {
   app.post('/api/brain-warmup', withUserKeys, async (_req: Request, res: Response) => {
     const groqApiKey = getGroqApiKey();
     const geminiClients = getGeminiClients();
+    const kokoroState = getKokoroState();
     const now = Date.now();
-    const shouldProbeKokoro = !KOKORO_PAUSED && now - lastKokoroProbeAt >= 3 * 60 * 1000;
+    const shouldProbeKokoro = !KOKORO_PAUSED && now - kokoroState.lastProbeAt >= 3 * 60 * 1000;
 
     if (!groqApiKey && !geminiClients && !shouldProbeKokoro) {
-      res.json({ ok: true, skipped: true, voiceOrder: getVoiceOrder(), kokoroFast: kokoroFastAndReady });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ ok: true, skipped: true, voiceOrder: getVoiceOrder(), kokoroFast: kokoroState.fastAndReady });
       return;
     }
 
-    const credFingerprint = `${groqApiKey ? groqApiKey.slice(-6) : 'none'}::${getGeminiApiKey()?.slice(-6) || 'none'}`;
+    const credFingerprint = getLlmBucketHash();
     const lastRun = lastBrainWarmupByKeys.get(credFingerprint) ?? 0;
     const shouldProbeLlm = Boolean(groqApiKey || geminiClients) && now - lastRun >= 10 * 60 * 1000;
 
     if (!shouldProbeLlm && !shouldProbeKokoro) {
-      res.json({ ok: true, skipped: true, voiceOrder: getVoiceOrder(), kokoroFast: kokoroFastAndReady });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ ok: true, skipped: true, voiceOrder: getVoiceOrder(), kokoroFast: kokoroState.fastAndReady });
       return;
     }
 
     if (shouldProbeLlm) {
-      if (lastBrainWarmupByKeys.size >= 50) {
-        const oldest = lastBrainWarmupByKeys.keys().next().value;
-        if (oldest !== undefined) lastBrainWarmupByKeys.delete(oldest);
-      }
-      lastBrainWarmupByKeys.set(credFingerprint, now);
+      storeInBoundedMap(lastBrainWarmupByKeys, MAX_WARMUP_ENTRIES, credFingerprint, now);
     }
 
     const tasks: Array<Promise<void>> = [];
 
     if (shouldProbeKokoro) {
-      lastKokoroProbeAt = now;
+      kokoroState.lastProbeAt = now;
       tasks.push(
         (async () => {
           const t0 = Date.now();
@@ -1473,13 +1723,13 @@ async function startServer() {
             const elapsed = Date.now() - t0;
             markKokoroResult(true, elapsed, KOKORO_FAST_THRESHOLD_MS);
             console.log(
-              `[Warmup] Kokoro MYSTRALSON ${kokoroFastAndReady ? 'rapide/actif' : 'trop lent'} (${elapsed}ms)`
+              `[Warmup] Voix HD ${kokoroState.fastAndReady ? 'rapide/actif' : 'trop lent'} (${elapsed}ms)`
             );
           } catch (err) {
             const elapsed = Date.now() - t0;
             markKokoroResult(false, elapsed);
             console.warn(
-              `[Warmup] Kokoro MYSTRALSON indisponible (${elapsed}ms):`,
+              `[Warmup] Voix HD indisponible (${elapsed}ms):`,
               err instanceof Error ? err.message : err
             );
           }
@@ -1514,7 +1764,7 @@ async function startServer() {
               if (r.ok) {
                 markModelHealthy('groq', model, Date.now() - t0);
               } else {
-                markModelBusy('groq', model, new Error(`KALHALHA (${r.status})`));
+                markModelBusy('groq', model, new Error(`Cerveau B (${r.status})`));
               }
             } catch (err) {
               markModelBusy('groq', model, err);
@@ -1540,7 +1790,7 @@ async function startServer() {
                   store: false,
                 }),
                 8000,
-                `Warmup ROOD (${model})`
+                `Warmup Cerveau A (${model})`
               );
               markModelHealthy('gemini', model, Date.now() - t0);
             } catch (err) {
@@ -1552,16 +1802,17 @@ async function startServer() {
     }
 
     await Promise.allSettled(tasks);
+    const doneNow = Date.now();
     res.setHeader('Cache-Control', 'no-store');
     res.json({
       ok: true,
       readyGroq: orderModelsByHealth('groq', GROQ_FAST_CHAT_MODELS).filter((m) =>
-        (modelCooldownMap.get(`groq:${m}`) ?? 0) <= Date.now()
+        isModelHealthy('groq', m, doneNow)
       ),
       readyGemini: orderModelsByHealth('gemini', GEMINI_TEXT_MODELS).filter((m) =>
-        (modelCooldownMap.get(`gemini:${m}`) ?? 0) <= Date.now()
+        isModelHealthy('gemini', m, doneNow)
       ),
-      kokoroFast: kokoroFastAndReady,
+      kokoroFast: kokoroState.fastAndReady,
       voiceOrder: getVoiceOrder(),
     });
   });
@@ -1577,7 +1828,7 @@ async function startServer() {
       if (!groqApiKey && !geminiApiKey) {
         res.status(503).json({
           error:
-            "Aucune clé API personnelle trouvée. Ouvrez « Mes clés API » et ajoutez au moins votre clé ROOD ou KALHALHA.",
+            "Aucune clé API personnelle trouvée. Ouvrez « Mes clés API » et ajoutez au moins votre clé Cerveau A ou Cerveau B.",
         });
         return;
       }
@@ -1735,7 +1986,7 @@ async function startServer() {
     if (!groqApiKey && !geminiApiKey) {
       res.status(503).json({
         error:
-          "Aucune clé API personnelle trouvée. Ouvrez « Mes clés API » et ajoutez au moins votre clé ROOD ou KALHALHA.",
+          "Aucune clé API personnelle trouvée. Ouvrez « Mes clés API » et ajoutez au moins votre clé Cerveau A ou Cerveau B.",
       });
       return;
     }
@@ -1754,14 +2005,15 @@ async function startServer() {
     const scriptOnly = req.body?.scriptOnly === true;
 
     const exprKey = expression.toLowerCase();
-    const scriptKey = `${getPreferredBrain()}::${exprKey}`;
+    const userBucket = getUserBucketHash();
+    const scriptKey = `${userBucket}::${getPreferredBrain()}::${exprKey}`;
 
     const getOrCreateCoachScript = async (): Promise<{ script: string; cached: boolean }> => {
       const cached = coachScriptCache.get(scriptKey);
       if (cached) {
         return { script: cached, cached: true };
       }
-      const inFlightKey = `${scriptKey}::${groqApiKey || ''}::${geminiApiKey || ''}`;
+      const inFlightKey = `${scriptKey}::${getLlmBucketHash()}`;
       let pending = inFlightCoachScripts.get(inFlightKey);
       if (!pending) {
         pending = generateOralCoachScript(groqApiKey, expression)
@@ -1800,12 +2052,15 @@ async function startServer() {
       }
     }
 
+    const deepgramActive = isDeepgramEnabled();
     const cacheKey = `${edgeVoice}::${speaker}::${getPreferredVoice()}::${scriptKey}`;
-    const cached = coachAudioCache.get(cacheKey);
-    if (cached) {
-      res.setHeader('Cache-Control', 'no-store');
-      res.json({ ...cached, cached: true });
-      return;
+    if (!deepgramActive) {
+      const cached = coachAudioCache.get(cacheKey);
+      if (cached) {
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({ ...cached, cached: true });
+        return;
+      }
     }
 
     try {
@@ -1819,11 +2074,32 @@ async function startServer() {
       for (const engine of getVoiceOrder()) {
         try {
           let result: CachedCoachPayload;
-          if (engine === 'edge-neural') {
+          if (engine === 'deepgram') {
+            const deepgramKey = getDeepgramKey();
+            if (!deepgramKey) {
+              throw new Error('Clé Deepgram manquante.');
+            }
+            const dg = await synthesizeWithDeepgramTts({
+              apiKey: deepgramKey,
+              text: script,
+              rawSpeaker,
+              speaker,
+              deepgramVoice: getPreferredDeepgramVoice(),
+              timeoutMs: 25000,
+            });
+            result = {
+              engine,
+              speaker,
+              voiceModel: dg.voiceModel,
+              fullAudioBase64: dg.audioBase64,
+              fullMimeType: dg.mimeType,
+              sentences: sentenceTexts.map((text) => ({ text })),
+            };
+          } else if (engine === 'edge-neural') {
             const edgeSentences = await synthesizeEdgeCoachLesson(
               prepareCalmCoachSpeechText(script),
               edgeVoice,
-              '-6%'
+              '-15%'
             );
             result = {
               engine,
@@ -1854,7 +2130,9 @@ async function startServer() {
               throw kokoroErr;
             }
           }
-          storeInCoachCache(cacheKey, result);
+          if (!deepgramActive) {
+            storeInCoachCache(cacheKey, result);
+          }
           res.setHeader('Cache-Control', 'no-store');
           res.json(result);
           return;
@@ -1893,19 +2171,23 @@ async function startServer() {
         ? Math.max(0.5, Math.min(2.0, Number(rawSpeed.toFixed(2))))
         : 0.94;
     const warmupOnly = req.body?.warmup === true;
+    const deepgramActive = !warmupOnly && isDeepgramEnabled();
     const activeLeadVoice = warmupOnly ? 'edge-neural' : getVoiceOrder()[0];
-    const ttsCacheKey = `${getPreferredVoice()}::${activeLeadVoice}::${edgeVoice}::${speaker}::${speed.toFixed(2)}::${cleaned}`;
+    const cacheSpeedKey = activeLeadVoice === 'edge-neural' ? 'edge-fixed' : speed.toFixed(2);
+    const ttsCacheKey = `${getUserBucketHash()}::${getPreferredVoice()}::${activeLeadVoice}::${edgeVoice}::${speaker}::${cacheSpeedKey}::${cleaned}`;
 
-    const cachedTts = ttsAudioCache.get(ttsCacheKey);
-    if (cachedTts) {
-      res.setHeader('Cache-Control', 'no-store');
-      res.json({ ...cachedTts, cached: true, synthesisMs: 0 });
-      return;
+    if (!deepgramActive) {
+      const cachedTts = ttsAudioCache.get(ttsCacheKey);
+      if (cachedTts) {
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({ ...cachedTts, cached: true, synthesisMs: 0 });
+        return;
+      }
     }
 
     try {
       const ttsStartMs = Date.now();
-      let pending = inFlightTtsRequests.get(ttsCacheKey);
+      let pending = !deepgramActive ? inFlightTtsRequests.get(ttsCacheKey) : undefined;
       if (!pending) {
         pending = (async (): Promise<CachedTtsPayload> => {
           let lastVoiceErr: unknown = null;
@@ -1913,12 +2195,33 @@ async function startServer() {
           const hasNextFallback = engines.length > 1;
           for (const engine of engines) {
             try {
+              if (engine === 'deepgram') {
+                const deepgramKey = getDeepgramKey();
+                if (!deepgramKey) {
+                  throw new Error('Clé Deepgram manquante.');
+                }
+                const dg = await synthesizeWithDeepgramTts({
+                  apiKey: deepgramKey,
+                  text: cleaned,
+                  rawSpeaker,
+                  speaker,
+                  deepgramVoice: getPreferredDeepgramVoice(),
+                  timeoutMs: 12000,
+                });
+                return {
+                  audioBase64: dg.audioBase64,
+                  mimeType: dg.mimeType,
+                  speaker,
+                  voiceModel: dg.voiceModel,
+                  engine,
+                };
+              }
               if (engine === 'edge-neural') {
                 const spokenText = warmupOnly ? cleaned : prepareCalmCoachSpeechText(cleaned);
                 const { audioBase64, mimeType } = await synthesizeEdgeSpeech(
                   spokenText,
                   edgeVoice,
-                  '-6%'
+                  '-15%'
                 );
                 return {
                   audioBase64,
@@ -1958,9 +2261,13 @@ async function startServer() {
             ? lastVoiceErr
             : new Error('Aucun moteur vocal disponible.');
         })().finally(() => {
-          inFlightTtsRequests.delete(ttsCacheKey);
+          if (!deepgramActive) {
+            inFlightTtsRequests.delete(ttsCacheKey);
+          }
         });
-        inFlightTtsRequests.set(ttsCacheKey, pending);
+        if (!deepgramActive) {
+          inFlightTtsRequests.set(ttsCacheKey, pending);
+        }
       }
 
       const payload = await pending;
@@ -1968,7 +2275,9 @@ async function startServer() {
       if (!warmupOnly) {
         console.log(`[TIMING] tts_piece (${payload.engine}, ${speed.toFixed(2)}x, ${cleaned.length}ch): ${synthesisMs}ms`);
       }
-      storeInBoundedMap(ttsAudioCache, MAX_TTS_CACHE, ttsCacheKey, payload);
+      if (!deepgramActive) {
+        storeInBoundedMap(ttsAudioCache, MAX_TTS_CACHE, ttsCacheKey, payload);
+      }
       res.setHeader('Cache-Control', 'no-store');
       res.json({ ...payload, synthesisMs });
     } catch (err) {
@@ -1985,12 +2294,13 @@ async function startServer() {
     }
   });
 
-  const TEST_KEY_SERVICES: readonly ApiKeyService[] = ['gemini', 'groq'];
+  type TestKeyService = ApiKeyService | 'deepgram';
+  const TEST_KEY_SERVICES: readonly TestKeyService[] = ['gemini', 'groq', 'deepgram'];
 
   // Vérifie qu'une clé personnelle fonctionne (appel minimal côté serveur, pas de souci CORS).
   // La clé n'est ni journalisée ni conservée.
   app.post('/api/test-key', async (req: Request, res: Response) => {
-    const service = req.body?.service as ApiKeyService;
+    const service = req.body?.service as TestKeyService;
     const key = sanitizeUserKey(req.body?.key);
     if (!TEST_KEY_SERVICES.includes(service) || !key) {
       res.status(400).json({ ok: false, message: 'Clé ou service invalide.' });
@@ -2004,9 +2314,14 @@ async function startServer() {
           headers: { 'x-goog-api-key': key },
           signal: AbortSignal.timeout(12000),
         });
-      } else {
+      } else if (service === 'groq') {
         response = await fetch(`${GROQ_API_BASE}/models`, {
           headers: { Authorization: `Bearer ${key}` },
+          signal: AbortSignal.timeout(12000),
+        });
+      } else {
+        response = await fetch('https://api.deepgram.com/v1/projects', {
+          headers: { Authorization: `Token ${key}` },
           signal: AbortSignal.timeout(12000),
         });
       }
@@ -2015,14 +2330,50 @@ async function startServer() {
         res.json({ ok: true, message: 'Clé valide.' });
       } else if (response.status === 401) {
         res.json({ ok: false, message: 'Clé refusée (invalide ou expirée).' });
+      } else if (service === 'deepgram' && response.status === 403) {
+        res.json({
+          ok: true,
+          message: 'Clé reconnue (permissions limitées : vérifiez que la synthèse vocale est autorisée).',
+        });
       } else if (response.status === 429) {
-        res.json({ ok: true, message: 'Clé valide, mais sa limite gratuite est atteinte pour le moment.' });
+        res.json({ ok: true, message: 'Clé valide, mais sa limite est atteinte pour le moment.' });
       } else {
         res.json({ ok: false, message: `Réponse inattendue du service (${response.status}).` });
       }
     } catch {
       res.status(502).json({ ok: false, message: 'Impossible de joindre le service pour le moment.' });
     }
+  });
+
+  const DEFAULT_PUBLISHED_APP_URL = 'https://expression-coach.ai.studio';
+
+  app.get('/api/app-url', (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const fwdProtoRaw = req.headers['x-forwarded-proto'];
+    const fwdHostRaw = req.headers['x-forwarded-host'];
+    const proto = (Array.isArray(fwdProtoRaw) ? fwdProtoRaw[0] : fwdProtoRaw || req.protocol || 'https')
+      .split(',')[0]
+      .trim();
+    const host = (Array.isArray(fwdHostRaw) ? fwdHostRaw[0] : fwdHostRaw || req.headers.host || '')
+      .split(',')[0]
+      .trim();
+    const fallbackOrigin = host ? `${proto}://${host}` : '';
+    const candidate = (process.env.PUBLISHED_APP_URL || '').trim() || (process.env.APP_URL || '').trim() || fallbackOrigin;
+
+    let publishUrl = DEFAULT_PUBLISHED_APP_URL;
+    try {
+      const parsed = new URL(candidate);
+      const isPreviewHost =
+        parsed.hostname.startsWith('ais-dev-') ||
+        parsed.hostname.startsWith('ais-pre-') ||
+        parsed.hostname === 'localhost' ||
+        parsed.hostname === '127.0.0.1';
+      publishUrl = isPreviewHost ? DEFAULT_PUBLISHED_APP_URL : parsed.origin;
+    } catch {
+      publishUrl = DEFAULT_PUBLISHED_APP_URL;
+    }
+
+    res.json({ publishUrl });
   });
 
   app.use('/api', (err: unknown, _req: Request, res: Response, _next: NextFunction) => {

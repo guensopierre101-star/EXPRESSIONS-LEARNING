@@ -2,6 +2,8 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import type { NextFunction, Request, Response } from 'express';
 import { ALLOWED_EDGE_VOICES, DEFAULT_EDGE_VOICE } from './edgeTts.ts';
 import type { EdgeVoiceId } from './edgeTts.ts';
+import { ALLOWED_DEEPGRAM_VOICES, DEFAULT_DEEPGRAM_VOICE } from './deepgramTts.ts';
+import type { DeepgramVoiceId } from './deepgramTts.ts';
 
 export type ApiKeyService = 'gemini' | 'groq';
 export type RequestApiKeys = Partial<Record<ApiKeyService, string>>;
@@ -18,6 +20,10 @@ interface RequestContext {
   brain: BrainEngine;
   voice: VoiceEngineChoice;
   edgeVoice: EdgeVoiceId;
+  deepgramKey: string | null;
+  deepgramEnabled: boolean;
+  deepgramVoice: DeepgramVoiceId;
+  userScope: string | null;
 }
 
 const BRAIN_VALUES: readonly BrainEngine[] = ['auto', 'groq', 'gemini'];
@@ -85,11 +91,45 @@ export function withUserKeys(req: Request, _res: Response, next: NextFunction): 
   const edgeValue = (Array.isArray(edgeRaw) ? edgeRaw[0] : edgeRaw) as EdgeVoiceId | undefined;
   const edgeVoice = edgeValue && ALLOWED_EDGE_VOICES.has(edgeValue) ? edgeValue : DEFAULT_EDGE_VOICE;
 
-  store.run({ keys, brain, voice, edgeVoice }, () => next());
+  const dgKeyRaw = req.headers['x-user-deepgram-key'];
+  const dgKey = sanitizeUserKey(Array.isArray(dgKeyRaw) ? dgKeyRaw[0] : dgKeyRaw);
+  const dgEnabledRaw = req.headers['x-deepgram-enabled'];
+  const dgEnabledFlag = (Array.isArray(dgEnabledRaw) ? dgEnabledRaw[0] : dgEnabledRaw) === 'true';
+  const deepgramEnabled = dgEnabledFlag && Boolean(dgKey);
+
+  const dgVoiceRaw = req.headers['x-deepgram-voice'];
+  const dgVoiceValue = (Array.isArray(dgVoiceRaw) ? dgVoiceRaw[0] : dgVoiceRaw)
+    ?.trim()
+    .toLowerCase() as DeepgramVoiceId | undefined;
+  const deepgramVoice =
+    dgVoiceValue && ALLOWED_DEEPGRAM_VOICES.has(dgVoiceValue)
+      ? dgVoiceValue
+      : DEFAULT_DEEPGRAM_VOICE;
+
+  const userScopeRaw = req.headers['x-user-scope'];
+  const userScopeCandidate = (Array.isArray(userScopeRaw) ? userScopeRaw[0] : userScopeRaw)?.trim();
+  const userScope =
+    userScopeCandidate && /^[A-Za-z0-9_-]{4,128}$/.test(userScopeCandidate)
+      ? userScopeCandidate
+      : null;
+
+  store.run(
+    { keys, brain, voice, edgeVoice, deepgramKey: dgKey, deepgramEnabled, deepgramVoice, userScope },
+    () => next()
+  );
 }
 
 export function getRequestKey(service: ApiKeyService): string | null {
   return store.getStore()?.keys[service] ?? null;
+}
+
+export function getDeepgramKey(): string | null {
+  return store.getStore()?.deepgramKey ?? null;
+}
+
+export function isDeepgramEnabled(): boolean {
+  const ctx = store.getStore();
+  return Boolean(ctx?.deepgramEnabled && ctx?.deepgramKey);
 }
 
 export function getPreferredBrain(): BrainEngine {
@@ -102,6 +142,15 @@ export function getPreferredVoice(): VoiceEngineChoice {
 
 export function getPreferredEdgeVoice(): EdgeVoiceId {
   return store.getStore()?.edgeVoice ?? DEFAULT_EDGE_VOICE;
+}
+
+export function getPreferredDeepgramVoice(): DeepgramVoiceId {
+  return store.getStore()?.deepgramVoice ?? DEFAULT_DEEPGRAM_VOICE;
+}
+
+/** Identifiant opaque facultatif pour isoler les caches/cooldowns serveur par utilisateur. Ne sert jamais à l'authentification. */
+export function getUserScopeHint(): string | null {
+  return store.getStore()?.userScope ?? null;
 }
 
 /** Vrai si ce moteur « Cerveau » peut être utilisé (mode auto = tous ; mode manuel = seulement celui choisi). */
