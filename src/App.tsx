@@ -28,6 +28,7 @@ import {
 } from 'lucide-react';
 import {
   ADMIN_EMAIL,
+  FIREBASE_PROJECT_ID,
   buildPracticeEntryId,
   clearCloudPracticeHistory,
   deleteAccessRequestRecord,
@@ -2773,7 +2774,7 @@ export default function App() {
           ? `Connexion Google impossible pour le moment (${code}).`
           : 'Connexion Google impossible pour le moment.';
         if (code === 'auth/unauthorized-domain') {
-          msg = `Domaine non autorisé dans Firebase (${host || 'aperçu'}). Ajoutez ce domaine dans Firebase Console → Authentication → Settings → Authorized domains.`;
+          msg = `Domaine non autorisé dans Firebase (${host || 'aperçu'}). Cette app utilise le projet Firebase « ${FIREBASE_PROJECT_ID} ». Ajoutez ce domaine dans Firebase Console (projet ${FIREBASE_PROJECT_ID}) → Authentication → Settings → Authorized domains.`;
         } else if (code === 'auth/popup-blocked') {
           msg = 'La fenêtre Google a été bloquée par le navigateur. Autorisez les pop-ups pour ce site puis réessayez.';
         } else if (code === 'auth/operation-not-allowed') {
